@@ -60,11 +60,11 @@ type AppModel struct {
 	projectStore           *project.Store
 	activeProject          string
 	// Project picker overlay (N: new, P: switch).
-	projectPicker    bool
-	projectList      []string
-	projectCursor    int
-	creatingProject  bool
-	newProjectInput  textinput.Model
+	projectPicker   bool
+	projectList     []string
+	projectCursor   int
+	creatingProject bool
+	newProjectInput textinput.Model
 	// Confirm wipe (D: delete persisted history).
 	confirmWipe bool
 	// Intercept queue tab (3) and floating editor.
@@ -1131,7 +1131,6 @@ func filterReconInScope(s *recon.ReconSummary, sc *scope.Manager) *recon.ReconSu
 	}
 	return &filtered
 }
-
 
 func (m *AppModel) ensureProjectStore() {
 	if m.projectStore == nil {

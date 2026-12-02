@@ -38,10 +38,10 @@ type Service interface {
 
 // HTTPService is the concrete implementation using net/http.
 type HTTPService struct {
-	client         *http.Client
-	noRedirect     *http.Client
-	scope          scope.Service
-	maxRespBytes   int64
+	client       *http.Client
+	noRedirect   *http.Client
+	scope        scope.Service
+	maxRespBytes int64
 }
 
 // NewHTTPService creates a new HTTPService with an optional scope checker.

@@ -358,7 +358,7 @@ func (s *SQLiteStore) ListScopePresets(ctx context.Context) ([]scope.Preset, err
 }
 
 func (s *SQLiteStore) SaveScopePreset(ctx context.Context, p *scope.Preset) error {
-	_, err := s.db.ExecContext(ctx, 
+	_, err := s.db.ExecContext(ctx,
 		`INSERT OR REPLACE INTO scope_presets (id, name, created_at, updated_at) VALUES (?,?,?,?)`,
 		p.ID, p.Name,
 		p.CreatedAt.UTC().Format(time.RFC3339Nano),
@@ -373,7 +373,7 @@ func (s *SQLiteStore) DeleteScopePreset(ctx context.Context, id string) error {
 }
 
 func (s *SQLiteStore) LoadScopeRulesForPreset(ctx context.Context, presetID string) ([]scope.Rule, error) {
-	rows, err := s.db.QueryContext(ctx, 
+	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, preset_id, kind, pattern, match_mode, action, enabled, priority, note, created_at, updated_at
 		 FROM scope_rules WHERE preset_id = ? ORDER BY priority DESC, created_at`,
 		presetID,
@@ -516,21 +516,21 @@ type scannable interface {
 
 func scanFlow(row scannable) (*model.Flow, error) {
 	var (
-		f            model.Flow
-		startStr     string
-		durNS        int64
-		stateStr     string
-		scopeStr     string
-		tagsJSON     string
-		reqMethod    sql.NullString
-		reqURL       sql.NullString
-		reqVersion   sql.NullString
-		reqHeaders   sql.NullString
-		reqBody      []byte
-		respStatus   sql.NullInt64
-		respVersion  sql.NullString
-		respHeaders  sql.NullString
-		respBody     []byte
+		f           model.Flow
+		startStr    string
+		durNS       int64
+		stateStr    string
+		scopeStr    string
+		tagsJSON    string
+		reqMethod   sql.NullString
+		reqURL      sql.NullString
+		reqVersion  sql.NullString
+		reqHeaders  sql.NullString
+		reqBody     []byte
+		respStatus  sql.NullInt64
+		respVersion sql.NullString
+		respHeaders sql.NullString
+		respBody    []byte
 	)
 	if err := row.Scan(
 		&f.ID, &startStr, &durNS, &f.ClientAddr, &f.ServerAddr,

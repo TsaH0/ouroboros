@@ -63,13 +63,15 @@ func NewInterceptModel(st store.Store, width, height int) *InterceptModel {
 	}
 }
 
-func (m *InterceptModel) ID() string { return m.id }
-func (m *InterceptModel) Title() string { return "Intercept" }
-func (m *InterceptModel) Init() tea.Cmd { return nil }
+func (m *InterceptModel) ID() string      { return m.id }
+func (m *InterceptModel) Title() string   { return "Intercept" }
+func (m *InterceptModel) Init() tea.Cmd   { return nil }
 func (m *InterceptModel) IsEditing() bool { return false }
-func (m *InterceptModel) HelpText() string { return "enter: edit  f: forward  d: drop  C: clear all  q: back" }
+func (m *InterceptModel) HelpText() string {
+	return "enter: edit  f: forward  d: drop  C: clear all  q: back"
+}
 func (m *InterceptModel) Focus() {}
-func (m *InterceptModel) Blur() {}
+func (m *InterceptModel) Blur()  {}
 
 func (m *InterceptModel) Resize(w, h int) { m.setSize(w, h) }
 
@@ -224,5 +226,3 @@ func (m *InterceptModel) SelectedFlow() *model.Flow {
 	}
 	return m.flows[0]
 }
-
-

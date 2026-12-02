@@ -29,8 +29,8 @@ type ScopeModel struct {
 	store     store.Store
 	rules     []scope.Rule
 	presets   []scope.Preset
-	table     table.Model        // rule table
-	presetTbl table.Model        // preset table
+	table     table.Model // rule table
+	presetTbl table.Model // preset table
 	input     textinput.Model
 	search    textinput.Model
 	searching bool
@@ -49,15 +49,15 @@ type ScopeModel struct {
 }
 
 type scopeKeyMap struct {
-	back         key.Binding
-	add          key.Binding
-	delete       key.Binding
-	toggle       key.Binding
-	search       key.Binding
-	importOne    key.Binding
-	importAll    key.Binding
-	newPreset    key.Binding
-	switchFocus  key.Binding
+	back           key.Binding
+	add            key.Binding
+	delete         key.Binding
+	toggle         key.Binding
+	search         key.Binding
+	importOne      key.Binding
+	importAll      key.Binding
+	newPreset      key.Binding
+	switchFocus    key.Binding
 	activatePreset key.Binding
 }
 

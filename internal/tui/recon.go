@@ -50,19 +50,19 @@ type reconResultMsg struct {
 
 // ReconModel is the TUI model for the Recon Intelligence Workspace.
 type ReconModel struct {
-	engine    *recon.Engine
-	scopeSvc  scope.Service
-	target    textinput.Model
-	summary   *recon.ReconSummary
-	progress  *recon.ProgressUpdate
-	loading   bool
-	tab       reconTab
-	spinner   spinner.Model
-	viewport  viewport.Model
-	keymap    reconKeyMap
-	width     int
-	height    int
-	err       error
+	engine       *recon.Engine
+	scopeSvc     scope.Service
+	target       textinput.Model
+	summary      *recon.ReconSummary
+	progress     *recon.ProgressUpdate
+	loading      bool
+	tab          reconTab
+	spinner      spinner.Model
+	viewport     viewport.Model
+	keymap       reconKeyMap
+	width        int
+	height       int
+	err          error
 	scopeBlocked bool
 }
 
@@ -426,5 +426,3 @@ func renderReconVulns(s *recon.ReconSummary) string {
 	}
 	return b.String()
 }
-
-

@@ -11,8 +11,8 @@ const (
 )
 
 type cacheEntry struct {
-	summary   *ReconSummary
-	storedAt  time.Time
+	summary  *ReconSummary
+	storedAt time.Time
 }
 
 // Cache stores recon results during the session with a TTL and entry cap so

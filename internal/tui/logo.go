@@ -4,7 +4,7 @@ import "charm.land/lipgloss/v2"
 
 // Logo — compact and banner variants.
 const (
-	logoSmall = "◉ Ouroboros"
+	logoSmall  = "◉ Ouroboros"
 	logoBanner = `
   ╭───── ◆ ─────╮
   │  O U R O B O R O S  │

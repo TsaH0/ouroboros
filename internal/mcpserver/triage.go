@@ -12,10 +12,10 @@ import (
 
 // Triage categories, in the order they are reported.
 const (
-	CatInjection      = "injection"
-	CatRiskyParams    = "risky_params"
-	CatServerErrors   = "server_errors"
-	CatAuth           = "auth"
+	CatInjection       = "injection"
+	CatRiskyParams     = "risky_params"
+	CatServerErrors    = "server_errors"
+	CatAuth            = "auth"
 	CatSensitivePaths  = "sensitive_paths"
 	CatSecurityHeaders = "security_headers"
 )

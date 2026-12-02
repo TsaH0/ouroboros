@@ -21,8 +21,8 @@ type MatchMode string
 
 const (
 	MatchModeLiteral  MatchMode = "literal"  // exact match (case-insensitive for host)
-	MatchModeWildcard MatchMode = "wildcard"  // glob-style: * matches any sequence, ? matches one char
-	MatchModeRegex    MatchMode = "regex"     // full regular expression (anchored)
+	MatchModeWildcard MatchMode = "wildcard" // glob-style: * matches any sequence, ? matches one char
+	MatchModeRegex    MatchMode = "regex"    // full regular expression (anchored)
 )
 
 // Action is the rule's effect when it matches.

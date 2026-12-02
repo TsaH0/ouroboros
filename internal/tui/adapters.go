@@ -119,8 +119,8 @@ func (v *scopeView) HelpText() string {
 func (v *scopeView) IsEditing() bool {
 	return v.ScopeModel.adding || v.ScopeModel.searching || v.ScopeModel.addingPreset
 }
-func (v *scopeView) Focus()          {}
-func (v *scopeView) Blur()           {}
+func (v *scopeView) Focus() {}
+func (v *scopeView) Blur()  {}
 func (v *scopeView) Resize(w, h int) {
 	v.ScopeModel.width = w
 	v.ScopeModel.height = h
