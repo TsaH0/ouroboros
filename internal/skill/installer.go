@@ -12,6 +12,16 @@ import (
 //go:embed assets/*
 var assets embed.FS
 
+// References returns the embedded recon reference documents
+// (references/*.md), shared with the MCP server's resources.
+func References() fs.FS {
+	sub, err := fs.Sub(assets, "assets/references")
+	if err != nil {
+		panic(err) // unreachable: the path is a compile-time embed
+	}
+	return sub
+}
+
 // Install writes skill files to dir. Existing files are replaced by current version.
 func Install(dir string) error {
 	if dir == "" {

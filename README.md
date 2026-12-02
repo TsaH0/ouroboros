@@ -29,6 +29,7 @@ Ouroboros captures HTTP/HTTPS traffic, lets you inspect and edit requests, and r
 - Project save/load for engagement scope
 - Recon providers: `subfinder`, `gau`, `waybackurls`, `whatweb`, `searchsploit`
 - SQLite WAL persistence at `~/.config/ouroboros/ouroboros.db`
+- **MCP server** (`ouroboros mcp`) that gives any LLM agent read-only, scope-aware access to captured traffic for bug bounty triage
 - Optional Ouroboros Advisor skill for offline traffic triage through `query.sh`
 
 ## Install
@@ -73,7 +74,50 @@ Firefox and Chromium-based browsers may need separate certificate-store configur
 
 Set browser proxy to `127.0.0.1:8080`, then browse. Ouroboros records flows automatically.
 
+## MCP server (LLM agents)
+
+`ouroboros mcp` runs a [Model Context Protocol](https://modelcontextprotocol.io) server over stdio. Any MCP client (Claude Code, Claude Desktop, Cursor, Gemini CLI and others) can then triage captured traffic. The server reads the same SQLite database as the proxy, so you can run it while Ouroboros is capturing.
+
+```sh
+claude mcp add ouroboros -- ouroboros mcp            # Claude Code
+claude mcp add ouroboros -- ouroboros mcp --db ./engagement.db
+```
+
+Generic client config:
+
+```json
+{ "mcpServers": { "ouroboros": { "command": "ouroboros", "args": ["mcp"] } } }
+```
+
+**Tools** (all read-only, organized as progressive layers):
+
+| Layer | Tools |
+|---|---|
+| 1 Survey | `overview`, `list_hosts`, `list_scope` |
+| 2 Map | `search_flows`, `list_endpoints`, `list_parameters` (parameter names tagged as IDOR, SSRF/redirect, privilege, file-inclusion or credential candidates) |
+| 3 Triage | `triage_summary`, `triage` (injection payloads, risky params, 5xx, auth, sensitive paths) |
+| 4 Inspect | `get_flow`, `get_flow_body` (paged; binary bodies as base64), `export_curl`, `compare_flows` (structured diff for proving IDOR/authz bugs) |
+| 5 Review | `list_analyses` |
+
+**Resources:** `ouroboros://methodology/*` (methodology, 404 fingerprinting, 7-question validation gate, exploit lookup, recon pipeline) and `ouroboros://recon/*` (per-phase recon references).
+
+**Prompts:** `hunt` (scope-first triage of one target), `validate_finding`, `write_report`.
+
+Safety properties:
+
+- **No writes:** the connection is `query_only`, so the server can't modify the database.
+- **No network:** the server never sends traffic. Replaying requests stays with you, after you've checked scope.
+- **No SQL injection:** every argument is a bound parameter.
+- **Bounded output:** results are paged and body sizes are capped.
+- **Credentials redacted by default:** `Authorization`, `Cookie`, API-key headers and similar are redacted. `export_curl` swaps them for `$OUROBOROS_*` shell variables so session tokens don't end up in model context. Pass `include_credentials: true` to opt out.
+- **Untrusted content is labelled:** the server tells agents that captured bodies are untrusted data, which helps against prompt injection from target responses.
+
+Run `ouroboros mcp --help` for flags. `OUROBOROS_DB` overrides the default database path for both the proxy and the MCP server.
+
 ## Advisor skill
+
+The MCP server above is the recommended integration. The skill remains for agents without MCP support.
+
 
 Go installs binaries, not agent skills. Ouroboros therefore does **not** silently write files into a user's home directory during normal startup. Install skill explicitly:
 

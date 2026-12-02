@@ -29,6 +29,10 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "mcp" {
+		os.Exit(runMCP(os.Args[2:]))
+	}
+
 	installCA := flag.Bool("install-ca", false, "Print the CA certificate for browser installation")
 	installSkill := flag.Bool("install-skill", false, "Install Ouroboros Advisor skill to ~/.agents/skills")
 	skillDir := flag.String("skill-dir", "", "Skill install directory (default: ~/.agents/skills/ouroboros-advisor)")
@@ -62,15 +66,14 @@ func main() {
 	} else {
 		path := *dbPath
 		if path == "" {
-			home, err := os.UserHomeDir()
+			p, err := defaultDBPath()
 			if err != nil {
-				log.Fatalf("home dir: %v", err)
+				log.Fatalf("%v", err)
 			}
-			dir := filepath.Join(home, ".config", "ouroboros")
-			if err := os.MkdirAll(dir, 0700); err != nil {
+			if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
 				log.Fatalf("create config dir: %v", err)
 			}
-			path = filepath.Join(dir, "ouroboros.db")
+			path = p
 		}
 		sqlStore, err := store.NewSQLiteStore(path)
 		if err != nil {
@@ -133,11 +136,8 @@ func main() {
 	reconEngine := recon.NewEngine(reconCache, reconRunner, reconProviders)
 	app.SetReconEngine(reconEngine)
 
-	// LLM analysis is intentionally decoupled from the TUI.
-	// Use skills/ouroboros-advisor/scripts/query.sh (or the global skill) for
-	// AI-assisted traffic/recon triage:
-	//   bash skills/ouroboros-advisor/scripts/query.sh triage
-	//   bash skills/ouroboros-advisor/scripts/query.sh flow <id>
+	// LLM analysis is intentionally decoupled from the TUI. Agents connect
+	// through `ouroboros mcp` (see mcp.go), which reads the same database.
 
 	// Start proxy server.
 	proxyServer := &http.Server{
