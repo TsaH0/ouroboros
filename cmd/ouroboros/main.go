@@ -159,8 +159,9 @@ func main() {
 		fmt.Fprintf(os.Stderr, "tui error: %v\n", err)
 	}
 
-	// Shutdown proxy.
+	// Shutdown proxy and unblock any paused intercepted requests.
+	pxy.Close()
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutdownCancel()
-	proxyServer.Shutdown(shutdownCtx)
+	_ = proxyServer.Shutdown(shutdownCtx)
 }

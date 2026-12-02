@@ -23,6 +23,10 @@ import (
 	"github.com/TsaH0/ouroboros/internal/store"
 )
 
+// DefaultMaxBodyBytes caps buffered request/response bodies to protect against
+// OOM from large downloads or uploads passing through the proxy.
+const DefaultMaxBodyBytes = 10 << 20 // 10 MiB
+
 var hopHeaders = []string{
 	"Proxy-Connection",
 	"Proxy-Authorization",
@@ -44,12 +48,15 @@ type InterceptResult struct {
 // Proxy is an HTTP intercepting forward proxy.
 type Proxy struct {
 	store        store.Store
-	program      *tea.Program
+	program      atomic.Pointer[tea.Program]
 	scope        scope.Service
 	interceptSvc atomic.Pointer[interceptHolder] // swapped by the UI, read by every request
 	transport    http.RoundTripper
 	interceptCh  sync.Map // map[string]chan InterceptResult
 	ca           *CACert
+	maxBodyBytes int64
+	stopCh       chan struct{}
+	closeOnce    sync.Once
 }
 
 // interceptHolder lets an interface value be swapped atomically.
@@ -57,19 +64,36 @@ type interceptHolder struct{ svc intercept.Service }
 
 func New(s store.Store, p *tea.Program, sc scope.Service, is intercept.Service) *Proxy {
 	pxy := &Proxy{
-		store:   s,
-		program: p,
-		scope:   sc,
+		store: s,
+		scope: sc,
 		transport: &http.Transport{
-			MaxIdleConns:        100,
-			MaxIdleConnsPerHost: 10,
-			IdleConnTimeout:     90 * time.Second,
-			DisableCompression:  true,
-			ForceAttemptHTTP2:   false,
+			MaxIdleConns:          100,
+			MaxIdleConnsPerHost:   10,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 30 * time.Second,
+			DisableCompression:    true,
+			ForceAttemptHTTP2:     false,
 		},
+		maxBodyBytes: DefaultMaxBodyBytes,
+		stopCh:       make(chan struct{}),
+	}
+	if p != nil {
+		pxy.program.Store(p)
 	}
 	pxy.SetInterceptService(is)
 	return pxy
+}
+
+// Close releases idle upstream connections and unblocks any paused intercepted
+// requests so graceful shutdown does not stall waiting on user input.
+func (p *Proxy) Close() {
+	p.closeOnce.Do(func() {
+		close(p.stopCh)
+		if tr, ok := p.transport.(*http.Transport); ok {
+			tr.CloseIdleConnections()
+		}
+	})
 }
 
 func (p *Proxy) SetCA(ca *CACert) {
@@ -95,7 +119,50 @@ func (p *Proxy) IsInterceptPending(id string) bool {
 
 // SetProgram sets the tea.Program for sending events to the TUI.
 func (p *Proxy) SetProgram(program *tea.Program) {
-	p.program = program
+	p.program.Store(program)
+}
+
+func (p *Proxy) bodyLimit() int64 {
+	if p.maxBodyBytes > 0 {
+		return p.maxBodyBytes
+	}
+	return DefaultMaxBodyBytes
+}
+
+func readBodyBounded(r io.Reader, limit int64) ([]byte, bool, error) {
+	if r == nil {
+		return nil, false, nil
+	}
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if int64(len(data)) > limit {
+		return data[:limit], true, nil
+	}
+	return data, false, nil
+}
+
+// waitForIntercept pauses a request until the UI forwards/drops it, the client
+// disconnects, the proxy closes, or the 5-minute safety timer expires.
+func (p *Proxy) waitForIntercept(ctx context.Context, flowID string) (InterceptResult, string) {
+	ch := make(chan InterceptResult, 1)
+	p.interceptCh.Store(flowID, ch)
+	defer p.interceptCh.Delete(flowID)
+
+	timer := time.NewTimer(5 * time.Minute)
+	defer timer.Stop()
+
+	select {
+	case result := <-ch:
+		return result, ""
+	case <-ctx.Done():
+		return InterceptResult{Action: "drop"}, "client disconnected"
+	case <-p.stopCh:
+		return InterceptResult{Action: "drop"}, "proxy shutting down"
+	case <-timer.C:
+		return InterceptResult{Action: "drop"}, "intercept timeout"
+	}
 }
 
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -110,7 +177,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	flowID := newULID()
 
-	reqBody, err := io.ReadAll(r.Body)
+	reqBody, _, err := readBodyBounded(r.Body, p.bodyLimit())
 	r.Body.Close()
 	if err != nil {
 		http.Error(w, "failed to read request body", http.StatusInternalServerError)
@@ -146,36 +213,30 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = p.store.SaveFlow(context.Background(), flow)
 		p.sendEvent(msg.InterceptionRequired{FlowID: flow.ID})
 
-		ch := make(chan InterceptResult, 1)
-		p.interceptCh.Store(flow.ID, ch)
-		// Capture edited request if user modified in TUI (detail/repeater).
-		var edited *msg.EditedRequest
-		select {
-		case result := <-ch:
-			p.interceptCh.Delete(flow.ID)
-			if result.Action == "drop" {
-				flow.State = model.FlowDropped
-				p.finalizeFlow(flow, nil)
-				http.Error(w, "intercepted and dropped", http.StatusForbidden)
-				return
-			}
-			edited = result.Edited
-		case <-time.After(5 * time.Minute):
-			p.interceptCh.Delete(flow.ID)
+		result, reason := p.waitForIntercept(r.Context(), flow.ID)
+		if result.Action == "drop" {
 			flow.State = model.FlowDropped
+			if reason != "" {
+				flow.Error = reason
+			}
 			p.finalizeFlow(flow, nil)
-			http.Error(w, "intercept timeout", http.StatusGatewayTimeout)
+			if reason == "intercept timeout" {
+				http.Error(w, "intercept timeout", http.StatusGatewayTimeout)
+			} else {
+				http.Error(w, "intercepted and dropped", http.StatusForbidden)
+			}
 			return
 		}
-		// Apply edits to the flow/request if present.
-		if edited != nil {
+		if edited := result.Edited; edited != nil {
 			if edited.Method != "" {
 				flow.Request.Method = edited.Method
 				r.Method = edited.Method
 			}
 			if edited.URL != "" {
 				flow.Request.URL = edited.URL
-				r.URL, _ = url.Parse(edited.URL)
+				if parsed, parseErr := url.Parse(edited.URL); parseErr == nil {
+					r.URL = parsed
+				}
 			}
 			if edited.Headers != nil {
 				flow.Request.Headers = edited.Headers
@@ -212,7 +273,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	removeHopHeaders(outReq.Header)
 	outReq.RequestURI = ""
 
-	resp, err := p.transport.(*http.Transport).RoundTrip(outReq)
+	resp, err := p.transport.RoundTrip(outReq)
 	if err != nil {
 		flow.Error = err.Error()
 		flow.State = model.FlowFailed
@@ -222,7 +283,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 
-	respBody, err := io.ReadAll(resp.Body)
+	respBody, _, err := readBodyBounded(resp.Body, p.bodyLimit())
 	if err != nil {
 		flow.Error = err.Error()
 		flow.State = model.FlowFailed
@@ -247,7 +308,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	copyHeaders(outHeaders, resp.Header)
 	removeHopHeaders(outHeaders)
 	w.WriteHeader(resp.StatusCode)
-	w.Write(respBody)
+	_, _ = w.Write(respBody)
 }
 
 func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
@@ -267,14 +328,13 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		Host:       host,
 		State:      model.FlowPending,
 	}
+	u := &url.URL{Scheme: "https", Host: host}
 	if p.scope != nil {
-		u := &url.URL{Scheme: "https", Host: host}
 		flow.ScopeStatus = p.scope.Status(u)
 	}
 	p.sendEvent(msg.FlowStarted{Flow: flow})
 
-	u := &url.URL{Scheme: "https", Host: host}
-	if p.ca != nil && p.scope.Evaluate(u) {
+	if p.ca != nil && (p.scope == nil || p.scope.Evaluate(u)) {
 		p.mitmConnect(w, r, flow, host)
 		return
 	}
@@ -290,6 +350,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 
 	hijacker, ok := w.(http.Hijacker)
 	if !ok {
+		destConn.Close()
 		flow.Error = "hijacking not supported"
 		flow.State = model.FlowFailed
 		p.finalizeFlow(flow, nil)
@@ -306,17 +367,21 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+	_, _ = clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
 
+	// Bidirectional tunnel copy. When either direction finishes, signal half-close
+	// (or close) on the destination so the opposite io.Copy does not hang forever.
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		io.Copy(destConn, clientConn)
+		_, _ = io.Copy(destConn, clientConn)
+		closeWriteOrClose(destConn)
 	}()
 	go func() {
 		defer wg.Done()
-		io.Copy(clientConn, destConn)
+		_, _ = io.Copy(clientConn, destConn)
+		closeWriteOrClose(clientConn)
 	}()
 	wg.Wait()
 
@@ -326,6 +391,14 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	flow.State = model.FlowCompleted
 	flow.Duration = time.Since(start)
 	p.finalizeFlow(flow, nil)
+}
+
+func closeWriteOrClose(c net.Conn) {
+	if cw, ok := c.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+		return
+	}
+	_ = c.Close()
 }
 
 // HandleInterceptCommand processes a forward/drop command from the TUI.
@@ -366,8 +439,8 @@ func (p *Proxy) finalizeFlow(flow *model.Flow, resp *model.Message) {
 }
 
 func (p *Proxy) sendEvent(e tea.Msg) {
-	if p.program != nil {
-		p.program.Send(e)
+	if prog := p.program.Load(); prog != nil {
+		prog.Send(e)
 	}
 }
 
@@ -389,16 +462,13 @@ func cloneHeaders(h http.Header) map[string][]string {
 
 func copyHeaders(dst, src http.Header) {
 	for k, v := range src {
-		dst[k] = v
+		dst[k] = append([]string(nil), v...)
 	}
 }
 
 func removeHopHeaders(h http.Header) {
 	for _, name := range hopHeaders {
 		h.Del(name)
-	}
-	if h.Get("Upgrade") != "" {
-		return
 	}
 }
 

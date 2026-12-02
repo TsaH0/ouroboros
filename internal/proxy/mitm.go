@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -31,6 +32,13 @@ func (r *readBufferedConn) Read(p []byte) (int, error) {
 	return r.Conn.Read(p)
 }
 
+func writeMITMError(bw *bufio.Writer, status int, msg string) {
+	body := msg + "\n"
+	_, _ = fmt.Fprintf(bw, "HTTP/1.1 %d %s\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+		status, http.StatusText(status), len(body), body)
+	_ = bw.Flush()
+}
+
 // mitmConnect handles CONNECT with MITM interception.
 func (p *Proxy) mitmConnect(w http.ResponseWriter, r *http.Request, flow *model.Flow, host string) {
 	hijacker, ok := w.(http.Hijacker)
@@ -54,14 +62,8 @@ func (p *Proxy) mitmConnect(w http.ResponseWriter, r *http.Request, flow *model.
 	bufConn := &readBufferedConn{Conn: clientConn, br: bufrw.Reader}
 
 	// Send 200 before TLS handshake.
-	clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+	_, _ = clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
 
-	// TLS config with dynamic cert generation.
-	// - MinVersion TLS12: Go defaults include 1.2+ ; explicit for clarity.
-	// - NextProtos advertises h2 + http/1.1 so browsers negotiating h2 don't
-	//   abort. We still speak http/1.1 on the wire (see resp.Proto rewrite).
-	// - GetCertificate normalizes SNI/host (strip port, lower-case) and
-	//   surfaces cert-gen errors with host context.
 	tlsConfig := &tls.Config{
 		MinVersion: tls.VersionTLS12,
 		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
@@ -73,11 +75,7 @@ func (p *Proxy) mitmConnect(w http.ResponseWriter, r *http.Request, flow *model.
 				sni = h
 			}
 			sni = strings.ToLower(strings.TrimSpace(sni))
-			cert, err := SignHost(p.ca, sni)
-			if err != nil {
-				return nil, err
-			}
-			return cert, nil
+			return SignHost(p.ca, sni)
 		},
 		NextProtos: []string{"http/1.1"},
 	}
@@ -88,8 +86,6 @@ func (p *Proxy) mitmConnect(w http.ResponseWriter, r *http.Request, flow *model.
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		errStr := err.Error()
 		lower := strings.ToLower(errStr)
-		// Classify: browser fault vs proxy fault.
-		// Browser: CA not trusted / pinning / HSTS / client abort.
 		isBrowserFault := strings.Contains(lower, "unknown authority") ||
 			strings.Contains(lower, "bad certificate") ||
 			strings.Contains(lower, "certificate signed by unknown") ||
@@ -111,9 +107,6 @@ func (p *Proxy) mitmConnect(w http.ResponseWriter, r *http.Request, flow *model.
 		if isTimeout {
 			fault = "browser/timeout"
 		}
-		// Keep flow.Error short for TUI table; full hint visible in detail pane.
-		// Do NOT log to stdout/stderr — it corrupts the Bubble Tea AltScreen.
-		// The failure is already persisted via finalizeFlow and visible as a failed flow.
 		flow.Error = "TLS handshake failed for " + host + ": " + errStr + " [" + fault + " fault] — " + hint
 		flow.State = model.FlowFailed
 		p.finalizeFlow(flow, nil)
@@ -121,27 +114,37 @@ func (p *Proxy) mitmConnect(w http.ResponseWriter, r *http.Request, flow *model.
 		return
 	}
 
+	defer func() {
+		tlsConn.Close()
+		clientConn.Close()
+	}()
+
 	// Read requests in a loop (HTTP/1.1 keep-alive).
 	br := bufio.NewReader(tlsConn)
 	bw := bufio.NewWriter(tlsConn)
 	for {
-		tlsConn.SetReadDeadline(time.Now().Add(30 * time.Second))
+		_ = tlsConn.SetReadDeadline(time.Now().Add(30 * time.Second))
 		req, err := http.ReadRequest(br)
 		if err != nil {
 			break // EOF or connection closed
 		}
-		tlsConn.SetReadDeadline(time.Time{})
+		_ = tlsConn.SetReadDeadline(time.Time{})
 
 		start := time.Now()
 		subFlowID := newULID()
+		reqHost := host
 
-		// Read request body.
-		reqBody, _ := io.ReadAll(req.Body)
+		// Read request body with memory bound.
+		reqBody, _, readErr := readBodyBounded(req.Body, p.bodyLimit())
 		req.Body.Close()
+		if readErr != nil {
+			writeMITMError(bw, http.StatusBadRequest, "failed to read request body")
+			break
+		}
 
 		reqMsg := &model.Message{
 			Method:      req.Method,
-			URL:         "https://" + host + req.URL.RequestURI(),
+			URL:         "https://" + reqHost + req.URL.RequestURI(),
 			HTTPVersion: formatHTTPVersion(req.ProtoMajor, req.ProtoMinor),
 			Headers:     cloneHeaders(req.Header),
 			Body:        reqBody,
@@ -152,9 +155,13 @@ func (p *Proxy) mitmConnect(w http.ResponseWriter, r *http.Request, flow *model.
 			StartTime:  start,
 			ClientAddr: r.RemoteAddr,
 			Scheme:     "https",
-			Host:       host,
+			Host:       reqHost,
 			Request:    reqMsg,
 			State:      model.FlowPending,
+		}
+		if p.scope != nil {
+			scopeURL := &url.URL{Scheme: "https", Host: reqHost, Path: req.URL.Path}
+			subFlow.ScopeStatus = p.scope.Status(scopeURL)
 		}
 		p.sendEvent(msg.FlowStarted{Flow: subFlow})
 
@@ -165,24 +172,22 @@ func (p *Proxy) mitmConnect(w http.ResponseWriter, r *http.Request, flow *model.
 			_ = p.store.SaveFlow(context.Background(), subFlow)
 			p.sendEvent(msg.InterceptionRequired{FlowID: subFlow.ID})
 
-			ch := make(chan InterceptResult, 1)
-			p.interceptCh.Store(subFlow.ID, ch)
-			select {
-			case result := <-ch:
-				p.interceptCh.Delete(subFlow.ID)
-				if result.Action == "drop" {
-					subFlow.State = model.FlowDropped
-					p.finalizeFlow(subFlow, nil)
-					continue
-				}
-				edited = result.Edited
-			case <-time.After(5 * time.Minute):
-				p.interceptCh.Delete(subFlow.ID)
+			result, reason := p.waitForIntercept(r.Context(), subFlow.ID)
+			if result.Action == "drop" {
 				subFlow.State = model.FlowDropped
+				if reason != "" {
+					subFlow.Error = reason
+				}
 				p.finalizeFlow(subFlow, nil)
-				continue
+				if reason == "intercept timeout" {
+					writeMITMError(bw, http.StatusGatewayTimeout, "intercept timeout")
+				} else {
+					writeMITMError(bw, http.StatusForbidden, "intercepted and dropped")
+				}
+				break
 			}
-			// Apply edits if user modified in TUI.
+			edited = result.Edited
+
 			if edited != nil {
 				if edited.Method != "" {
 					req.Method = edited.Method
@@ -190,7 +195,7 @@ func (p *Proxy) mitmConnect(w http.ResponseWriter, r *http.Request, flow *model.
 				}
 				if edited.URL != "" {
 					subFlow.Request.URL = edited.URL
-					if u, err := url.Parse(edited.URL); err == nil {
+					if u, parseErr := url.Parse(edited.URL); parseErr == nil {
 						req.URL = u
 					}
 				}
@@ -205,20 +210,21 @@ func (p *Proxy) mitmConnect(w http.ResponseWriter, r *http.Request, flow *model.
 			}
 		}
 
-		// Build upstream URL (use edited URL/path if present).
+		// Build upstream URL using local reqHost so editing one request's host
+		// never corrupts subsequent keep-alive requests on this connection.
 		targetURL := &url.URL{
 			Scheme:   "https",
-			Host:     host,
+			Host:     reqHost,
 			Path:     req.URL.Path,
 			RawQuery: req.URL.RawQuery,
 		}
 		if edited != nil && edited.URL != "" {
-			if u, err := url.Parse(edited.URL); err == nil {
+			if u, parseErr := url.Parse(edited.URL); parseErr == nil {
 				targetURL.Path = u.Path
 				targetURL.RawQuery = u.RawQuery
 				if u.Host != "" {
 					targetURL.Host = u.Host
-					host = u.Host
+					reqHost = u.Host
 				}
 			}
 		}
@@ -229,23 +235,32 @@ func (p *Proxy) mitmConnect(w http.ResponseWriter, r *http.Request, flow *model.
 			subFlow.Error = err.Error()
 			subFlow.State = model.FlowFailed
 			p.finalizeFlow(subFlow, nil)
-			continue
+			writeMITMError(bw, http.StatusBadGateway, "failed to create upstream request")
+			break
 		}
 		copyHeaders(outReq.Header, req.Header)
 		removeHopHeaders(outReq.Header)
 		outReq.ContentLength = int64(len(reqBody))
 		outReq.RequestURI = ""
 
-		resp, err := p.transport.(*http.Transport).RoundTrip(outReq)
+		resp, err := p.transport.RoundTrip(outReq)
 		if err != nil {
 			subFlow.Error = err.Error()
 			subFlow.State = model.FlowFailed
 			p.finalizeFlow(subFlow, nil)
-			continue
+			writeMITMError(bw, http.StatusBadGateway, "upstream request failed")
+			break
 		}
 
-		respBody, _ := io.ReadAll(resp.Body)
+		respBody, _, respReadErr := readBodyBounded(resp.Body, p.bodyLimit())
 		resp.Body.Close()
+		if respReadErr != nil {
+			subFlow.Error = respReadErr.Error()
+			subFlow.State = model.FlowFailed
+			p.finalizeFlow(subFlow, nil)
+			writeMITMError(bw, http.StatusBadGateway, "failed to read upstream response")
+			break
+		}
 
 		respMsg := &model.Message{
 			StatusCode:  resp.StatusCode,
@@ -275,7 +290,4 @@ func (p *Proxy) mitmConnect(w http.ResponseWriter, r *http.Request, flow *model.
 			break
 		}
 	}
-
-	tlsConn.Close()
-	clientConn.Close()
 }
