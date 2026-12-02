@@ -182,3 +182,50 @@ func TestLayout_FindPaneByID(t *testing.T) {
 		t.Fatal("FindPaneByID nonexistent should return nil")
 	}
 }
+
+// Closing a pane inside a nested split used to remove its sibling too:
+// removeLeaf checked whether the target was anywhere in a subtree, not
+// whether it was that direct child.
+func TestManager_CloseNestedPaneKeepsSibling(t *testing.T) {
+	m := NewManager()
+	m.AddPane(newTestView("p1", "Pane 1"))
+	m.SplitHSplit(newTestView("p2", "Pane 2"))
+	m.SplitVSplit(newTestView("p3", "Pane 3")) // layout: p1 | (p2 / p3), focus p3
+
+	m.CloseFocused()
+
+	var ids []string
+	for _, p := range m.Layout().Panes() {
+		ids = append(ids, p.ID)
+	}
+	if len(ids) != 2 || ids[0] != "p1" || ids[1] != "p2" {
+		t.Fatalf("panes after closing p3 = %v, want [p1 p2]", ids)
+	}
+}
+
+func TestManager_ClosePaneByID(t *testing.T) {
+	m := NewManager()
+	m.AddPane(newTestView("p1", "Pane 1"))
+	m.SplitHSplit(newTestView("p2", "Pane 2"))
+	m.SplitVSplit(newTestView("p3", "Pane 3")) // focus p3
+
+	m.ClosePane("p2") // not focused
+
+	var ids []string
+	for _, p := range m.Layout().Panes() {
+		ids = append(ids, p.ID)
+	}
+	if len(ids) != 2 || ids[0] != "p1" || ids[1] != "p3" {
+		t.Fatalf("panes = %v, want [p1 p3]", ids)
+	}
+	if m.FocusedPane() == nil || m.FocusedPane().ID != "p3" {
+		t.Fatalf("closing an unfocused pane must keep focus on p3, got %v", m.FocusedPane())
+	}
+
+	m.ClosePane("nope") // unknown ID is a no-op
+	m.ClosePane("p1")
+	m.ClosePane("p3")
+	if m.Layout() != nil || m.FocusedPane() != nil {
+		t.Fatal("closing every pane should leave an empty layout")
+	}
+}

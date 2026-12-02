@@ -27,10 +27,20 @@ import (
 	"github.com/TsaH0/ouroboros/internal/workspace"
 )
 
+// interceptController is the part of the proxy the UI drives: pausing,
+// forwarding and dropping intercepted flows. *proxy.Proxy implements it; tests
+// substitute a fake.
+type interceptController interface {
+	IsInterceptPending(id string) bool
+	HandleInterceptCommand(msg.ForwardInterceptedFlow)
+	HandleInterceptCommandDrop(msg.DropInterceptedFlow)
+	SetInterceptService(intercept.Service)
+}
+
 // AppModel is the top-level Bubble Tea model for the Ouroboros TUI.
 type AppModel struct {
 	store                  store.Store
-	proxy                  *proxy.Proxy
+	proxy                  interceptController // nil when running without a proxy
 	repeaterSvc            repeater.Service
 	reconMgr               *recon.Engine
 	reconProgressListening bool
@@ -244,51 +254,13 @@ func (m *AppModel) Update(mgs tea.Msg) (tea.Model, tea.Cmd) {
 		if m.proxy != nil {
 			m.proxy.HandleInterceptCommand(v)
 		}
-		if m.interceptModel != nil {
-			m.interceptModel.RemoveFlow(v.FlowID)
-		}
-		if m.floating != nil {
-			// If floating detail was for this flow, close it.
-			if dv, ok := m.floating.(*detailView); ok && dv.flow != nil && dv.flow.ID == v.FlowID {
-				m.closeFloating()
-			} else if v.FlowID == "" {
-				m.closeFloating()
-			}
-		}
-		// Also close detail pane if it was a split pane for this flow.
-		if m.ws != nil {
-			for _, p := range m.ws.Layout().Panes() {
-				if dv, ok := p.View.(*detailView); ok && dv.flow != nil && dv.flow.ID == v.FlowID {
-					m.ws.CloseFocused()
-					break
-				}
-			}
-		}
-		return m, nil
+		return m, m.finishInterceptedFlow(v.FlowID)
 
 	case msg.DropInterceptedFlow:
 		if m.proxy != nil {
 			m.proxy.HandleInterceptCommandDrop(v)
 		}
-		if m.interceptModel != nil {
-			m.interceptModel.RemoveFlow(v.FlowID)
-		}
-		if m.floating != nil {
-			if dv, ok := m.floating.(*detailView); ok && dv.flow != nil && dv.flow.ID == v.FlowID {
-				m.closeFloating()
-			} else if v.FlowID == "" {
-				m.closeFloating()
-			}
-		}
-		if m.ws != nil {
-			for _, p := range m.ws.Layout().Panes() {
-				if dv, ok := p.View.(*detailView); ok && dv.flow != nil && dv.flow.ID == v.FlowID {
-					m.ws.CloseFocused()
-					break
-				}
-			}
-		}
-		return m, nil
+		return m, m.finishInterceptedFlow(v.FlowID)
 
 	case detailOpenRepeaterMsg:
 		repeater := NewRepeaterModel(v.flow, m.width, m.height)
@@ -301,10 +273,16 @@ func (m *AppModel) Update(mgs tea.Msg) (tea.Model, tea.Cmd) {
 		return m, pane.View.Init()
 
 	case recon.ProgressUpdate:
+		var cmds []tea.Cmd
 		if m.ws != nil {
-			return m, m.ws.Update(v)
+			cmds = append(cmds, m.ws.Update(v))
 		}
-		return m, nil
+		// waitForReconProgress delivers one update per call; re-arm it so the
+		// next update is read too (otherwise the engine's buffer fills up).
+		if m.reconMgr != nil {
+			cmds = append(cmds, waitForReconProgress(m.reconMgr.ProgressChan()))
+		}
+		return m, tea.Batch(cmds...)
 
 	case reconResultMsg:
 		if m.ws != nil {
@@ -329,16 +307,10 @@ func (m *AppModel) Update(mgs tea.Msg) (tea.Model, tea.Cmd) {
 		return m, run
 
 	case repeaterResultMsg:
-		if m.ws != nil {
-			return m, m.ws.Update(v)
-		}
-		return m, nil
+		return m, m.deliverToRepeaters(v)
 
 	case repeaterScopeBlockMsg:
-		if m.ws != nil {
-			return m, m.ws.Update(v)
-		}
-		return m, nil
+		return m, m.deliverToRepeaters(v)
 
 	case repeaterSendMsg:
 		// If this flow is currently intercepted and paused, forward the edited
@@ -353,18 +325,21 @@ func (m *AppModel) Update(mgs tea.Msg) (tea.Model, tea.Cmd) {
 					Body:    v.edits.Body,
 				},
 			})
-			// Close the repeater pane that was editing the intercepted flow.
-			if m.ws != nil {
-				m.ws.CloseFocused()
-			}
-			return m, nil
+			// Close the repeater that sent it (floating or a pane, focused
+			// or not), plus every other view of the now-released flow.
+			m.closeView(v.origin)
+			return m, m.finishInterceptedFlow(v.flow.ID)
+		}
+		replay := m.repeaterSvc.Replay
+		if v.override {
+			replay = m.repeaterSvc.ReplayOverride
 		}
 		return m, func() tea.Msg {
-			resp, err := m.repeaterSvc.Replay(context.Background(), v.flow, v.edits)
+			resp, err := replay(context.Background(), v.flow, v.edits)
 			if errors.Is(err, repeater.ErrOutOfScope) {
-				return repeaterScopeBlockMsg{}
+				return repeaterScopeBlockMsg{origin: v.origin}
 			}
-			return repeaterResultMsg{resp: resp, err: err}
+			return repeaterResultMsg{resp: resp, err: err, origin: v.origin}
 		}
 	}
 
@@ -374,6 +349,22 @@ func (m *AppModel) Update(mgs tea.Msg) (tea.Model, tea.Cmd) {
 		return m, cmd
 	}
 	return m, nil
+}
+
+// deliverToRepeaters hands a replay result to the floating repeater (it is
+// not a workspace pane, so a workspace broadcast would miss it) and to the
+// panes. Each repeater view ignores results addressed to another one.
+func (m *AppModel) deliverToRepeaters(result tea.Msg) tea.Cmd {
+	var cmds []tea.Cmd
+	if rv, ok := m.floating.(*repeaterView); ok {
+		updated, cmd := rv.Update(result)
+		m.floating = updated
+		cmds = append(cmds, cmd)
+	}
+	if m.ws != nil {
+		cmds = append(cmds, m.ws.Update(result))
+	}
+	return tea.Batch(cmds...)
 }
 
 func (m *AppModel) setInterceptEnabled(on bool) {
@@ -412,6 +403,62 @@ func (m *AppModel) openInterceptPane() tea.Cmd {
 	return nil
 }
 
+// finishInterceptedFlow tidies the UI once a paused flow has been forwarded
+// or dropped: it leaves the intercept queue and every detail view of it
+// closes, whether floating or in a pane, focused or not. An empty flowID
+// (a bare forward from the floating editor) just closes the overlay.
+func (m *AppModel) finishInterceptedFlow(flowID string) tea.Cmd {
+	if m.interceptModel != nil && flowID != "" {
+		m.interceptModel.RemoveFlow(flowID)
+	}
+	if m.floating != nil {
+		if dv, ok := m.floating.(*detailView); ok && dv.flow != nil && dv.flow.ID == flowID {
+			m.closeFloating()
+		} else if flowID == "" {
+			m.closeFloating()
+		}
+	}
+	if m.ws == nil {
+		return nil
+	}
+	var stale []string
+	if m.ws.Layout() != nil && flowID != "" {
+		for _, p := range m.ws.Layout().Panes() {
+			if dv, ok := p.View.(*detailView); ok && dv.flow != nil && dv.flow.ID == flowID {
+				stale = append(stale, p.ID)
+			}
+		}
+	}
+	for _, id := range stale {
+		m.ws.ClosePane(id)
+	}
+	return m.ensureAPane()
+}
+
+// closeView closes the view with the given ID: the floating overlay if it is
+// that view, otherwise the workspace pane with that ID.
+func (m *AppModel) closeView(id string) {
+	if id == "" {
+		return
+	}
+	if m.floating != nil && m.floating.ID() == id {
+		m.closeFloating()
+		return
+	}
+	if m.ws != nil {
+		m.ws.ClosePane(id)
+	}
+}
+
+// ensureAPane reopens History if closing views left the workspace empty, so
+// the user is never left looking at a blank screen.
+func (m *AppModel) ensureAPane() tea.Cmd {
+	if m.ws != nil && m.ws.Layout() == nil {
+		return m.openHistoryPane()
+	}
+	return nil
+}
+
 func (m *AppModel) openFloating(v workspace.View) tea.Cmd {
 	m.floating = v
 	if v != nil {
@@ -441,6 +488,14 @@ func (m *AppModel) closeFloating() {
 func (m *AppModel) handleFloatingKey(v tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if m.floating == nil {
 		return m, nil
+	}
+	// A view in insert mode gets every key: 'q' is a letter to type and esc
+	// returns it to normal mode. Closing the overlay here would discard the
+	// user's edits.
+	if m.floating.IsEditing() {
+		updated, cmd := m.floating.Update(v)
+		m.floating = updated
+		return m, cmd
 	}
 	// esc/q closes floating without forwarding (flow stays paused until f/d).
 	if key.Matches(v, key.NewBinding(key.WithKeys("esc", "q"))) {
@@ -508,8 +563,7 @@ func (m *AppModel) handleInterceptKey(v tea.KeyPressMsg) (bool, tea.Cmd) {
 		if m.proxy != nil {
 			m.proxy.HandleInterceptCommand(msg.ForwardInterceptedFlow{FlowID: flow.ID})
 		}
-		im.RemoveFlow(flow.ID)
-		return true, nil
+		return true, m.finishInterceptedFlow(flow.ID)
 	case key.Matches(v, key.NewBinding(key.WithKeys("d"))):
 		flow := im.SelectedFlow()
 		if flow == nil {
@@ -518,8 +572,7 @@ func (m *AppModel) handleInterceptKey(v tea.KeyPressMsg) (bool, tea.Cmd) {
 		if m.proxy != nil {
 			m.proxy.HandleInterceptCommandDrop(msg.DropInterceptedFlow{FlowID: flow.ID})
 		}
-		im.RemoveFlow(flow.ID)
-		return true, nil
+		return true, m.finishInterceptedFlow(flow.ID)
 	case key.Matches(v, key.NewBinding(key.WithKeys("C"))):
 		// Clear all: drop all pending.
 		for _, f := range im.flows {
@@ -1324,9 +1377,16 @@ func NewAppModel(s store.Store, p *proxy.Proxy, sc *scope.Manager) *AppModel {
 
 	ps, _ := project.NewStore("")
 
+	// Keep m.proxy a true nil interface when there is no proxy, so the
+	// m.proxy != nil guards work.
+	var ic interceptController
+	if p != nil {
+		ic = p
+	}
+
 	return &AppModel{
 		store:        s,
-		proxy:        p,
+		proxy:        ic,
 		scopeMgr:     sc,
 		repeaterSvc:  repeater.NewHTTPService(sc),
 		ws:           ws,

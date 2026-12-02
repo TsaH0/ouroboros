@@ -43,8 +43,19 @@ func NewMemoryStore() *MemoryStore {
 func (s *MemoryStore) SaveFlow(_ context.Context, f *model.Flow) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Upsert, like SQLite's INSERT OR REPLACE: a flow saved again (for
+	// example intercepted, then completed) keeps its place in the list.
+	if _, exists := s.byID[f.ID]; exists {
+		for i, existing := range s.flows {
+			if existing.ID == f.ID {
+				s.flows[i] = f
+				break
+			}
+		}
+	} else {
+		s.flows = append(s.flows, f)
+	}
 	s.byID[f.ID] = f
-	s.flows = append(s.flows, f)
 	return nil
 }
 

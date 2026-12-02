@@ -35,13 +35,15 @@ type RepeaterModel struct {
 }
 
 type repeaterKeyMap struct {
-	send     key.Binding
-	sendEdit key.Binding
-	back     key.Binding
-	next     key.Binding
-	prev     key.Binding
-	edit     key.Binding
-	done     key.Binding
+	send      key.Binding
+	sendEdit  key.Binding // insert mode: non-printable keys only
+	back      key.Binding
+	next      key.Binding
+	prev      key.Binding
+	fieldNext key.Binding // insert mode: non-printable keys only
+	fieldPrev key.Binding
+	edit      key.Binding
+	done      key.Binding
 }
 
 func NewRepeaterModel(flow *model.Flow, width, height int) RepeaterModel {
@@ -70,12 +72,14 @@ func NewRepeaterModel(flow *model.Flow, width, height int) RepeaterModel {
 		height:    height,
 		keymap: repeaterKeyMap{
 			send:     key.NewBinding(key.WithKeys("enter", "s", "f5", "ctrl+j"), key.WithHelp("enter/s/f5", "send")),
-			sendEdit: key.NewBinding(key.WithKeys("s", "f5", "ctrl+j"), key.WithHelp("s/f5", "send")),
-			back:     key.NewBinding(key.WithKeys("q", "esc"), key.WithHelp("q", "back")),
-			next:     key.NewBinding(key.WithKeys("j", "down", "tab"), key.WithHelp("j/tab", "next")),
-			prev:     key.NewBinding(key.WithKeys("k", "up", "shift+tab"), key.WithHelp("k", "prev")),
-			edit:     key.NewBinding(key.WithKeys("i"), key.WithHelp("i", "edit")),
-			done:     key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "normal")),
+			sendEdit:  key.NewBinding(key.WithKeys("f5", "ctrl+j"), key.WithHelp("f5/ctrl+j", "send")),
+			back:      key.NewBinding(key.WithKeys("q", "esc"), key.WithHelp("q", "back")),
+			next:      key.NewBinding(key.WithKeys("j", "down", "tab"), key.WithHelp("j/tab", "next")),
+			prev:      key.NewBinding(key.WithKeys("k", "up", "shift+tab"), key.WithHelp("k", "prev")),
+			fieldNext: key.NewBinding(key.WithKeys("tab"), key.WithHelp("tab", "next field")),
+			fieldPrev: key.NewBinding(key.WithKeys("shift+tab"), key.WithHelp("shift+tab", "prev field")),
+			edit:      key.NewBinding(key.WithKeys("i"), key.WithHelp("i", "edit")),
+			done:      key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "normal")),
 		},
 	}
 
@@ -96,6 +100,12 @@ func (m RepeaterModel) Init() tea.Cmd {
 
 func (m RepeaterModel) Update(mgs tea.Msg) (RepeaterModel, tea.Cmd) {
 	switch v := mgs.(type) {
+	case repeaterResultMsg:
+		setRepeaterResponse(&m, v.resp, v.err)
+		return m, nil
+	case repeaterScopeBlockMsg:
+		m.scopeBlocked = true
+		return m, nil
 	case tea.PasteMsg:
 		if m.editing {
 			return m.updateFocusedInput(mgs)
@@ -111,8 +121,9 @@ func (m RepeaterModel) Update(mgs tea.Msg) (RepeaterModel, tea.Cmd) {
 		if m.scopeBlocked {
 			switch {
 			case key.Matches(v, key.NewBinding(key.WithKeys("y", "Y"))):
+				// The user confirmed sending to an out-of-scope target.
 				m.scopeBlocked = false
-				return m, m.sendCmd()
+				return m, m.sendCmdWith(true)
 			case key.Matches(v, key.NewBinding(key.WithKeys("n", "N", "esc"))):
 				m.scopeBlocked = false
 				return m, nil
@@ -127,11 +138,11 @@ func (m RepeaterModel) Update(mgs tea.Msg) (RepeaterModel, tea.Cmd) {
 				return m, nil
 			case key.Matches(v, m.keymap.sendEdit):
 				return m, m.sendCmd()
-			case key.Matches(v, m.keymap.next):
+			case key.Matches(v, m.keymap.fieldNext):
 				m.focusIdx = (m.focusIdx + 1) % 4
 				m.updateFocus()
 				return m, nil
-			case key.Matches(v, m.keymap.prev):
+			case key.Matches(v, m.keymap.fieldPrev):
 				m.focusIdx = (m.focusIdx + 3) % 4
 				m.updateFocus()
 				return m, nil
@@ -172,9 +183,15 @@ func (m RepeaterModel) Update(mgs tea.Msg) (RepeaterModel, tea.Cmd) {
 }
 
 func (m RepeaterModel) sendCmd() tea.Cmd {
+	return m.sendCmdWith(false)
+}
+
+// sendCmdWith builds the send command; override skips the scope check.
+func (m RepeaterModel) sendCmdWith(override bool) tea.Cmd {
 	return func() tea.Msg {
 		return repeaterSendMsg{
-			flow: m.flow,
+			override: override,
+			flow:     m.flow,
 			edits: repeater.Edits{
 				Method:  strings.TrimSpace(m.methodIn.Value()),
 				URL:     strings.TrimSpace(m.urlIn.Value()),
@@ -267,7 +284,7 @@ func (m RepeaterModel) View() tea.View {
 		respContent = "(no response yet — press enter, s, F5, or ctrl+j from normal mode to send)"
 	}
 
-	help := "NORMAL: j/k/tab move  i edit  enter/s/f5 send  q back | INSERT: esc normal  tab next  s/f5 send"
+	help := "NORMAL: j/k/tab move  i edit  enter/s/f5 send  q back | INSERT: esc normal  tab/shift+tab field  f5/ctrl+j send"
 	footer := lipgloss.NewStyle().Foreground(lipgloss.Color("240")).MaxWidth(width).Render(help)
 
 	s := lipgloss.JoinVertical(lipgloss.Left,
@@ -294,25 +311,28 @@ func (m RepeaterModel) renderFieldLabel(idx int, base, active lipgloss.Style, la
 type repeaterSendMsg struct {
 	flow  *model.Flow
 	edits repeater.Edits
+	// override skips the scope check; set only after the user confirmed an
+	// out-of-scope send with y.
+	override bool
+	// origin is the ID of the repeater view that sent it, so the result goes
+	// back to that view and no other. Stamped by repeaterView.
+	origin string
 }
 
 // repeaterScopeBlockMsg is sent when the repeater target is out of scope.
-type repeaterScopeBlockMsg struct{}
+type repeaterScopeBlockMsg struct {
+	origin string
+}
 
 // repeaterResultMsg carries the replay response back to the TUI.
 type repeaterResultMsg struct {
-	resp *model.Message
-	err  error
+	resp   *model.Message
+	err    error
+	origin string
 }
 
 func renderHeaders(h map[string][]string) string {
-	var b strings.Builder
-	for k, vals := range h {
-		for _, v := range vals {
-			b.WriteString(k + ": " + v + "\n")
-		}
-	}
-	return b.String()
+	return renderHeadersForEdit(h)
 }
 
 func parseHeaders(s string) map[string][]string {
@@ -338,7 +358,7 @@ func setRepeaterResponse(m *RepeaterModel, resp *model.Message, err error) {
 	m.respErr = err
 	var b bytes.Buffer
 	if err != nil {
-		fmt.Fprintf(&b, "Replay error: %v\n", err)
+		fmt.Fprintf(&b, "Replay error: %s\n", sanitizeForTUI(err.Error()))
 		m.respView.SetContent(b.String())
 		return
 	}
@@ -346,16 +366,15 @@ func setRepeaterResponse(m *RepeaterModel, resp *model.Message, err error) {
 		m.respView.SetContent("Replay returned no response.")
 		return
 	}
-	fmt.Fprintf(&b, "%s %d\n", resp.HTTPVersion, resp.StatusCode)
-	for k, vals := range resp.Headers {
-		for _, v := range vals {
-			fmt.Fprintf(&b, "%s: %s\n", k, v)
-		}
-	}
+	// Everything below came from the network; never write raw control
+	// bytes to the terminal. renderBody also handles gzip and binary bodies.
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "%s %d\n", sanitizeForTUI(resp.HTTPVersion), resp.StatusCode)
+	writeHeaders(&sb, resp.Headers)
 	if len(resp.Body) > 0 {
-		fmt.Fprintf(&b, "\n%s\n", string(resp.Body))
+		fmt.Fprintf(&sb, "\n%s\n", renderBody(resp.Body, resp.Headers, "Response Body"))
 	}
-	m.respView.SetContent(b.String())
+	m.respView.SetContent(sb.String())
 }
 
 func max(a, b int) int {

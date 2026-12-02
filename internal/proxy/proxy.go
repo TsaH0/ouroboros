@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"fmt"
@@ -8,8 +9,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"charm.land/bubbletea/v2"
@@ -45,18 +46,20 @@ type Proxy struct {
 	store        store.Store
 	program      *tea.Program
 	scope        scope.Service
-	interceptSvc intercept.Service
+	interceptSvc atomic.Pointer[interceptHolder] // swapped by the UI, read by every request
 	transport    http.RoundTripper
 	interceptCh  sync.Map // map[string]chan InterceptResult
 	ca           *CACert
 }
 
+// interceptHolder lets an interface value be swapped atomically.
+type interceptHolder struct{ svc intercept.Service }
+
 func New(s store.Store, p *tea.Program, sc scope.Service, is intercept.Service) *Proxy {
-	return &Proxy{
-		store:        s,
-		program:      p,
-		scope:        sc,
-		interceptSvc: is,
+	pxy := &Proxy{
+		store:   s,
+		program: p,
+		scope:   sc,
 		transport: &http.Transport{
 			MaxIdleConns:        100,
 			MaxIdleConnsPerHost: 10,
@@ -65,14 +68,24 @@ func New(s store.Store, p *tea.Program, sc scope.Service, is intercept.Service) 
 			ForceAttemptHTTP2:   false,
 		},
 	}
+	pxy.SetInterceptService(is)
+	return pxy
 }
 
 func (p *Proxy) SetCA(ca *CACert) {
 	p.ca = ca
 }
 
+// SetInterceptService replaces the intercept rules. It is called from the UI
+// goroutine while request goroutines are reading them, so the swap is atomic.
 func (p *Proxy) SetInterceptService(svc intercept.Service) {
-	p.interceptSvc = svc
+	p.interceptSvc.Store(&interceptHolder{svc: svc})
+}
+
+// shouldIntercept reports whether the current intercept rules pause flow.
+func (p *Proxy) shouldIntercept(flow *model.Flow) bool {
+	h := p.interceptSvc.Load()
+	return h != nil && h.svc != nil && h.svc.Evaluate(flow)
 }
 
 func (p *Proxy) IsInterceptPending(id string) bool {
@@ -128,7 +141,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	p.sendEvent(msg.FlowStarted{Flow: flow})
 
 	// Check intercept.
-	if p.interceptSvc != nil && p.interceptSvc.Evaluate(flow) {
+	if p.shouldIntercept(flow) {
 		flow.State = model.FlowIntercepted
 		_ = p.store.SaveFlow(context.Background(), flow)
 		p.sendEvent(msg.InterceptionRequired{FlowID: flow.ID})
@@ -185,7 +198,9 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL.String(), nil)
+	// The body may have been edited while intercepted, so its length comes
+	// from the bytes actually sent, not from the client's original request.
+	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL.String(), bytes.NewReader(reqBody))
 	if err != nil {
 		flow.Error = err.Error()
 		flow.State = model.FlowFailed
@@ -195,8 +210,6 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	copyHeaders(outReq.Header, r.Header)
 	removeHopHeaders(outReq.Header)
-	outReq.ContentLength = r.ContentLength
-	outReq.Body = io.NopCloser(strings.NewReader(string(reqBody)))
 	outReq.RequestURI = ""
 
 	resp, err := p.transport.(*http.Transport).RoundTrip(outReq)
@@ -317,16 +330,24 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 
 // HandleInterceptCommand processes a forward/drop command from the TUI.
 func (p *Proxy) HandleInterceptCommand(cmd msg.ForwardInterceptedFlow) {
-	if v, ok := p.interceptCh.Load(cmd.FlowID); ok {
-		ch := v.(chan InterceptResult)
-		ch <- InterceptResult{Action: "forward", Edited: cmd.Edited}
-	}
+	p.decide(cmd.FlowID, InterceptResult{Action: "forward", Edited: cmd.Edited})
 }
 
 func (p *Proxy) HandleInterceptCommandDrop(cmd msg.DropInterceptedFlow) {
-	if v, ok := p.interceptCh.Load(cmd.FlowID); ok {
-		ch := v.(chan InterceptResult)
-		ch <- InterceptResult{Action: "drop"}
+	p.decide(cmd.FlowID, InterceptResult{Action: "drop"})
+}
+
+// decide delivers the decision for a paused flow. It is called on the UI
+// goroutine, so it must never block: the channel holds one decision, the
+// first one wins, and any later one for the same flow is discarded.
+func (p *Proxy) decide(flowID string, r InterceptResult) {
+	v, ok := p.interceptCh.Load(flowID)
+	if !ok {
+		return
+	}
+	select {
+	case v.(chan InterceptResult) <- r:
+	default:
 	}
 }
 

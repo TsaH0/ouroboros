@@ -149,23 +149,29 @@ func (m *Manager) replaceLeaf(node *Layout, id string, kind LayoutKind, newPane 
 
 // CloseFocused removes the focused pane. If it's the last pane, the layout becomes nil.
 func (m *Manager) CloseFocused() {
-	if m.layout == nil || m.focusedID == "" {
+	if m.focusedID == "" {
 		return
 	}
+	m.ClosePane(m.focusedID)
+}
 
-	// If it's the only pane, clear everything.
+// ClosePane removes the pane with the given ID, focused or not. Focus stays
+// where it was unless the focused pane itself was closed, in which case the
+// first remaining pane gets it. An unknown ID is a no-op.
+func (m *Manager) ClosePane(id string) {
+	if m.layout == nil || m.layout.FindPaneByID(id) == nil {
+		return
+	}
 	if len(m.layout.Panes()) <= 1 {
 		m.layout = nil
 		m.focusedID = ""
 		return
 	}
-
-	// Find the parent of the focused pane and replace it with the sibling.
-	m.layout = m.removeLeaf(m.layout, m.focusedID)
-	// Focus the first remaining pane.
-	panes := m.layout.Panes()
-	if len(panes) > 0 {
-		m.focusPane(panes[0].ID)
+	m.layout = m.removeLeaf(m.layout, id)
+	if m.layout.FindPaneByID(m.focusedID) == nil {
+		if panes := m.layout.Panes(); len(panes) > 0 {
+			m.focusPane(panes[0].ID)
+		}
 	}
 	m.Resize(m.width, m.height)
 }
@@ -182,23 +188,14 @@ func (m *Manager) removeLeaf(node *Layout, id string) *Layout {
 		return node
 	}
 
-	// Check if either child contains the target.
-	if node.Left != nil {
-		leftPanes := node.Left.Panes()
-		for _, p := range leftPanes {
-			if p.ID == id {
-				// Replace parent with the right child.
-				return node.Right
-			}
-		}
+	// Only when the target is a direct leaf child does this split collapse
+	// into the sibling. If the target is deeper, recurse; collapsing here
+	// would throw away the target's own sibling as well.
+	if isLeafWithID(node.Left, id) {
+		return node.Right
 	}
-	if node.Right != nil {
-		rightPanes := node.Right.Panes()
-		for _, p := range rightPanes {
-			if p.ID == id {
-				return node.Left
-			}
-		}
+	if isLeafWithID(node.Right, id) {
+		return node.Left
 	}
 
 	// Recurse.
@@ -499,4 +496,8 @@ func (m *Manager) paneAt(x, y int) *Pane {
 		return nil // over help/status bar or out of bounds
 	}
 	return m.layout.paneAt(x, y, 0, 0, m.width, m.height-2)
+}
+
+func isLeafWithID(node *Layout, id string) bool {
+	return node != nil && node.Kind == LayoutLeaf && node.Pane != nil && node.Pane.ID == id
 }

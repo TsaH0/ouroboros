@@ -41,6 +41,16 @@ func (e *Engine) ProgressChan() <-chan ProgressUpdate {
 	return e.progressCh
 }
 
+// emit reports progress without ever blocking a run. Progress is advisory:
+// if the buffer is full because nobody is reading, the update is dropped
+// rather than stalling the providers (and the whole pipeline) on a send.
+func (e *Engine) emit(u ProgressUpdate) {
+	select {
+	case e.progressCh <- u:
+	default:
+	}
+}
+
 // SetDefaultTimeout configures the default per-provider timeout.
 func (e *Engine) SetDefaultTimeout(d time.Duration) {
 	e.defaultTimeout = d
@@ -74,7 +84,7 @@ func (e *Engine) Run(ctx context.Context, target string) (*ReconSummary, error) 
 				providerCtx, cancel := context.WithTimeout(ctx, timeout)
 				defer cancel()
 
-				e.progressCh <- ProgressUpdate{Provider: meta.Provider.Name(), Status: "running"}
+				e.emit(ProgressUpdate{Provider: meta.Provider.Name(), Status: "running"})
 
 				findings, err := meta.Provider.Run(providerCtx, target)
 				status := ProviderStatus{
@@ -95,11 +105,11 @@ func (e *Engine) Run(ctx context.Context, target string) (*ReconSummary, error) 
 				}
 				mu.Unlock()
 
-				e.progressCh <- ProgressUpdate{
+				e.emit(ProgressUpdate{
 					Provider: meta.Provider.Name(),
 					Status:   status.Status,
 					Error:    err,
-				}
+				})
 			}(pm)
 		}
 

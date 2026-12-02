@@ -83,3 +83,35 @@ func TestMemoryStore_ConcurrentSafety(t *testing.T) {
 		t.Fatalf("expected 100 flows, got %d", len(flows))
 	}
 }
+
+// A flow is saved more than once (intercepted, then final); like SQLite's
+// upsert, the memory store must keep one entry holding the latest state.
+func TestMemoryStore_SaveFlowTwiceReplaces(t *testing.T) {
+	s := NewMemoryStore()
+	ctx := context.Background()
+
+	if err := s.SaveFlow(ctx, &model.Flow{ID: "a", State: model.FlowIntercepted}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveFlow(ctx, &model.Flow{ID: "b", State: model.FlowCompleted}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveFlow(ctx, &model.Flow{ID: "a", State: model.FlowCompleted}); err != nil {
+		t.Fatal(err)
+	}
+
+	flows, _ := s.ListFlows(ctx)
+	if len(flows) != 2 {
+		t.Fatalf("ListFlows returned %d flows, want 2", len(flows))
+	}
+	if flows[0].ID != "a" || flows[1].ID != "b" {
+		t.Fatalf("order = [%s %s], want insertion order [a b]", flows[0].ID, flows[1].ID)
+	}
+	if flows[0].State != model.FlowCompleted {
+		t.Fatalf("flow a state = %s, want the latest save (completed)", flows[0].State)
+	}
+	got, _ := s.GetFlow(ctx, "a")
+	if got.State != model.FlowCompleted {
+		t.Fatalf("GetFlow a state = %s, want completed", got.State)
+	}
+}

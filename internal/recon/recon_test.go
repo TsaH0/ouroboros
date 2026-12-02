@@ -454,3 +454,32 @@ func TestFormatSummary(t *testing.T) {
 		t.Fatalf("FormatSummary = %q, want %q", got, want)
 	}
 }
+
+// Progress updates are advisory: a run must never block because nobody is
+// reading them.
+func TestEngine_ProgressNeverBlocksRuns(t *testing.T) {
+	var providers []ProviderMetadata
+	for i := 0; i < 5; i++ {
+		providers = append(providers, ProviderMetadata{
+			Provider: &mockProvider{name: fmt.Sprintf("p%d", i), findings: []ReconFinding{{Type: "host", Source: "test", Value: "a.example"}}},
+			Role:     RoleDiscovery,
+		})
+	}
+	e := NewEngine(NewCache(), nil, providers)
+
+	for i := 1; i <= 6; i++ {
+		done := make(chan error, 1)
+		go func() {
+			_, err := e.Run(context.Background(), fmt.Sprintf("t%d.example", i))
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("run %d: %v", i, err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("run %d blocked: progress channel full with no reader", i)
+		}
+	}
+}

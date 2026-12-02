@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -35,14 +36,15 @@ type DetailModel struct {
 }
 
 type detailKeyMap struct {
-	forward  key.Binding
-	drop     key.Binding
-	back     key.Binding
-	edit     key.Binding
-	done     key.Binding
-	next     key.Binding
-	prev     key.Binding
-	repeater key.Binding
+	forward     key.Binding
+	forwardEdit key.Binding // insert mode: must not be a printable key
+	drop        key.Binding
+	back        key.Binding
+	edit        key.Binding
+	done        key.Binding
+	next        key.Binding
+	prev        key.Binding
+	repeater    key.Binding
 }
 
 // detailOpenRepeaterMsg asks AppModel to open a repeater for the flow.
@@ -79,14 +81,15 @@ func NewDetailModel(flow *model.Flow, width, height int) DetailModel {
 		width:     width,
 		height:    height,
 		keymap: detailKeyMap{
-			forward:  key.NewBinding(key.WithKeys("f"), key.WithHelp("f", "forward")),
-			drop:     key.NewBinding(key.WithKeys("d"), key.WithHelp("d", "drop")),
-			back:     key.NewBinding(key.WithKeys("q", "esc"), key.WithHelp("q", "back")),
-			edit:     key.NewBinding(key.WithKeys("e", "i"), key.WithHelp("e", "edit")),
-			done:     key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "done")),
-			next:     key.NewBinding(key.WithKeys("tab", "j", "down"), key.WithHelp("tab", "next field")),
-			prev:     key.NewBinding(key.WithKeys("shift+tab", "k", "up"), key.WithHelp("shift+tab", "prev")),
-			repeater: key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "repeater")),
+			forward:     key.NewBinding(key.WithKeys("f"), key.WithHelp("f", "forward")),
+			forwardEdit: key.NewBinding(key.WithKeys("f5", "ctrl+j"), key.WithHelp("f5", "forward edited")),
+			drop:        key.NewBinding(key.WithKeys("d"), key.WithHelp("d", "drop")),
+			back:        key.NewBinding(key.WithKeys("q", "esc"), key.WithHelp("q", "back")),
+			edit:        key.NewBinding(key.WithKeys("e", "i"), key.WithHelp("e", "edit")),
+			done:        key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "done")),
+			next:        key.NewBinding(key.WithKeys("tab"), key.WithHelp("tab", "next field")),
+			prev:        key.NewBinding(key.WithKeys("shift+tab"), key.WithHelp("shift+tab", "prev")),
+			repeater:    key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "repeater")),
 		},
 	}
 }
@@ -134,11 +137,10 @@ func (m DetailModel) Update(mgs tea.Msg) (DetailModel, tea.Cmd) {
 				m.focusIdx = (m.focusIdx + 3) % 4
 				m.updateEditFocus()
 				return m, nil
-			case key.Matches(v, m.keymap.forward):
-				// Forward with current edits even while in insert mode
+			case key.Matches(v, m.keymap.forwardEdit):
+				// Forward with the current edits without leaving insert mode.
+				// Printable keys (f, d, j, k...) are always typed, never commands.
 				return m, m.forwardCmd()
-			case key.Matches(v, m.keymap.drop):
-				return m, func() tea.Msg { return msg.DropInterceptedFlow{FlowID: m.flow.ID} }
 			}
 			return m.updateEditInputs(mgs)
 		}
@@ -240,7 +242,7 @@ func (m DetailModel) View() tea.View {
 		urlLine := m.renderFieldLabel(1, labelStyle, activeStyle, "URL:") + m.urlIn.View()
 		headersLine := m.renderFieldLabel(2, labelStyle, activeStyle, "Headers:") + "\n" + m.headersIn.View()
 		bodyLine := m.renderFieldLabel(3, labelStyle, activeStyle, "Body:") + "\n" + m.bodyIn.View()
-		helpLine := lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Render("tab/j/k: field  e: edit  f: forward edited  d: drop  esc: done  q: back")
+		helpLine := lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Render("INSERT  tab/shift+tab: field  f5/ctrl+j: forward edited  esc: normal mode (then f: forward, d: drop)")
 		s := lipgloss.JoinVertical(lipgloss.Left, header, methodLine, urlLine, headersLine, bodyLine, helpLine)
 		return tea.View{Content: s, AltScreen: true}
 	}
@@ -273,12 +275,38 @@ var _ = maxDetail // avoid unused if max defined elsewhere
 
 func renderHeadersForEdit(h map[string][]string) string {
 	var b strings.Builder
-	for k, vals := range h {
-		for _, v := range vals {
+	for _, k := range sortedHeaderNames(h) {
+		for _, v := range h[k] {
 			b.WriteString(k + ": " + v + "\n")
 		}
 	}
 	return b.String()
+}
+
+// sortedHeaderNames returns header names in a stable, case-insensitive order
+// so a flow renders the same way every time it is opened.
+func sortedHeaderNames(h map[string][]string) []string {
+	names := make([]string, 0, len(h))
+	for k := range h {
+		names = append(names, k)
+	}
+	sort.Slice(names, func(i, j int) bool {
+		li, lj := strings.ToLower(names[i]), strings.ToLower(names[j])
+		if li != lj {
+			return li < lj
+		}
+		return names[i] < names[j]
+	})
+	return names
+}
+
+// writeHeaders renders headers, sorted and sanitised, one per line.
+func writeHeaders(b *strings.Builder, h map[string][]string) {
+	for _, k := range sortedHeaderNames(h) {
+		for _, v := range h[k] {
+			fmt.Fprintf(b, "%s: %s\n", sanitizeForTUI(k), sanitizeForTUI(v))
+		}
+	}
 }
 
 func parseHeadersForDetail(s string) map[string][]string {
@@ -302,16 +330,15 @@ func parseHeadersForDetail(s string) map[string][]string {
 func renderFlowDetail(flow *model.Flow) string {
 	var b strings.Builder
 
+	// Every field below came from the network or from an edit of it: write
+	// nothing to the terminal unsanitised (escape sequences can clear the
+	// screen, move the cursor, retitle the window or write the clipboard).
 	b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("39")).Render("Request") + "\n")
 	if flow.Request != nil {
-		b.WriteString(fmt.Sprintf("Method: %s\n", flow.Request.Method))
-		b.WriteString(fmt.Sprintf("URL: %s\n", flow.Request.URL))
-		b.WriteString(fmt.Sprintf("Version: %s\n", flow.Request.HTTPVersion))
-		for k, vals := range flow.Request.Headers {
-			for _, v := range vals {
-				b.WriteString(fmt.Sprintf("%s: %s\n", k, v))
-			}
-		}
+		b.WriteString(fmt.Sprintf("Method: %s\n", sanitizeForTUI(flow.Request.Method)))
+		b.WriteString(fmt.Sprintf("URL: %s\n", sanitizeForTUI(flow.Request.URL)))
+		b.WriteString(fmt.Sprintf("Version: %s\n", sanitizeForTUI(flow.Request.HTTPVersion)))
+		writeHeaders(&b, flow.Request.Headers)
 		if len(flow.Request.Body) > 0 {
 			b.WriteString("\n" + renderBody(flow.Request.Body, flow.Request.Headers, "Request Body") + "\n")
 		}
@@ -320,19 +347,15 @@ func renderFlowDetail(flow *model.Flow) string {
 	b.WriteString("\n" + lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("39")).Render("Response") + "\n")
 	if flow.Response != nil {
 		b.WriteString(fmt.Sprintf("Status: %d\n", flow.Response.StatusCode))
-		b.WriteString(fmt.Sprintf("Version: %s\n", flow.Response.HTTPVersion))
-		for k, vals := range flow.Response.Headers {
-			for _, v := range vals {
-				b.WriteString(fmt.Sprintf("%s: %s\n", k, v))
-			}
-		}
+		b.WriteString(fmt.Sprintf("Version: %s\n", sanitizeForTUI(flow.Response.HTTPVersion)))
+		writeHeaders(&b, flow.Response.Headers)
 		if len(flow.Response.Body) > 0 {
 			b.WriteString("\n" + renderBody(flow.Response.Body, flow.Response.Headers, "Response Body") + "\n")
 		}
 	}
 
 	if flow.Error != "" {
-		b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("196")).Render("Error: ") + flow.Error + "\n")
+		b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("196")).Render("Error: ") + sanitizeForTUI(flow.Error) + "\n")
 	}
 
 	return b.String()
@@ -349,9 +372,13 @@ func renderBody(data []byte, headers map[string][]string, label string) string {
 		enc = strings.ToLower(enc)
 		if strings.Contains(enc, "gzip") {
 			if dec, err := tryGzip(data); err == nil {
-				data = dec
-				header := lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Render("[decompressed gzip " + fmt.Sprintf("%d", len(data)) + " bytes]")
-				return header + "\n" + renderBodyInner(data, headers, label)
+				note := fmt.Sprintf("[decompressed gzip %d bytes]", len(dec))
+				if len(dec) > gzipPreviewLimit {
+					dec = dec[:gzipPreviewLimit]
+					note = fmt.Sprintf("[decompressed gzip: first %d bytes, truncated]", gzipPreviewLimit)
+				}
+				header := lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Render(note)
+				return header + "\n" + renderBodyInner(dec, headers, label)
 			}
 		}
 	}
@@ -418,27 +445,41 @@ func isBinary(data []byte) bool {
 	return nonPrint > len(sample)/10
 }
 
+// sanitizeForTUI replaces every control character except tab and newline
+// with '·' so text from the network cannot drive the terminal. That covers
+// C0 (including ESC and BEL), DEL, and C1 (U+0080–U+009F, which some
+// terminals treat as 8-bit CSI/OSC introducers). CRLF line endings become
+// plain newlines; a lone CR would move the cursor and overwrite the line.
 func sanitizeForTUI(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
 	var b strings.Builder
+	b.Grow(len(s))
 	for _, r := range s {
-		if r < 32 && r != 9 && r != 10 && r != 13 {
+		switch {
+		case r == '\t' || r == '\n':
+			b.WriteRune(r)
+		case r < 0x20, r == 0x7f, r >= 0x80 && r <= 0x9f:
 			b.WriteRune('·')
-		} else if r == 0x7f {
-			b.WriteRune('·')
-		} else {
+		default:
 			b.WriteRune(r)
 		}
 	}
 	return b.String()
 }
 
+// gzipPreviewLimit bounds decompression for display. The preview shows 4 KB,
+// so inflating more only invites a gzip bomb (a few KB that expand to GBs).
+const gzipPreviewLimit = 64 << 10
+
+// tryGzip decompresses at most gzipPreviewLimit+1 bytes; a result longer
+// than gzipPreviewLimit means the body was truncated.
 func tryGzip(data []byte) ([]byte, error) {
 	r, err := gzip.NewReader(bytes.NewReader(data))
 	if err != nil {
 		return nil, err
 	}
 	defer r.Close()
-	return io.ReadAll(r)
+	return io.ReadAll(io.LimitReader(r, gzipPreviewLimit+1))
 }
 
 func hexDump(data []byte, cols int) string {

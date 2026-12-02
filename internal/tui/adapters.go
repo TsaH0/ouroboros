@@ -65,8 +65,35 @@ func (v *repeaterView) Resize(w, h int) {
 	v.RepeaterModel.height = h
 }
 func (v *repeaterView) Update(mgs tea.Msg) (workspace.View, tea.Cmd) {
+	// Results are broadcast to every repeater; each keeps only its own.
+	switch r := mgs.(type) {
+	case repeaterResultMsg:
+		if r.origin != v.ID() {
+			return v, nil
+		}
+	case repeaterScopeBlockMsg:
+		if r.origin != v.ID() {
+			return v, nil
+		}
+	}
 	updated, cmd := v.RepeaterModel.Update(mgs)
-	return &repeaterView{RepeaterModel: &updated, id: v.id}, cmd
+	return &repeaterView{RepeaterModel: &updated, id: v.id}, stampRepeaterOrigin(cmd, v.ID())
+}
+
+// stampRepeaterOrigin tags a send produced by cmd with the sending view's ID
+// so the AppModel can route the result back to that view.
+func stampRepeaterOrigin(cmd tea.Cmd, origin string) tea.Cmd {
+	if cmd == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		msg := cmd()
+		if send, ok := msg.(repeaterSendMsg); ok {
+			send.origin = origin
+			return send
+		}
+		return msg
+	}
 }
 
 // scopeView wraps a ScopeModel as a workspace.View.
@@ -119,9 +146,14 @@ func (v *detailView) Title() string { return "Detail" }
 func (v *detailView) View() string  { return v.DetailModel.View().Content }
 func (v *detailView) Focus()        {}
 func (v *detailView) HelpText() string {
-	return "f: forward  d: drop  q: back"
+	if v.DetailModel.editing {
+		return "tab/shift+tab: field  f5/ctrl+j: forward edited  esc: normal mode"
+	}
+	return "f: forward  d: drop  e: edit  r: repeater  q: back"
 }
-func (v *detailView) IsEditing() bool { return false }
+
+// IsEditing reports insert mode, so global shortcuts don't steal keystrokes.
+func (v *detailView) IsEditing() bool { return v.DetailModel.editing }
 func (v *detailView) Blur()           {}
 func (v *detailView) Resize(w, h int) {
 	v.DetailModel.width = w
