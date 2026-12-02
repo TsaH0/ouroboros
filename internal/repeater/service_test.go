@@ -102,3 +102,48 @@ func TestHTTPService_Replay_NoURL(t *testing.T) {
 		t.Fatal("expected error with no URL")
 	}
 }
+
+func TestHTTPService_Replay_HostOverrideAndNoRedirect(t *testing.T) {
+	var seenHost string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenHost = r.Host
+		if r.URL.Path == "/redirect" {
+			w.Header().Set("Location", "/final")
+			w.WriteHeader(http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	svc := NewHTTPService(nil)
+	flow := &model.Flow{
+		Request: &model.Message{
+			Method: http.MethodGet,
+			URL:    upstream.URL + "/redirect",
+		},
+	}
+
+	// Default: does not follow redirects (Burp/Caido Repeater behavior), honors Host header.
+	resp, err := svc.Replay(context.Background(), flow, Edits{
+		Headers: map[string][]string{"Host": {"vhost.internal"}},
+	})
+	if err != nil {
+		t.Fatalf("replay: %v", err)
+	}
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("status = %d, want 302", resp.StatusCode)
+	}
+	if seenHost != "vhost.internal" {
+		t.Fatalf("Host header = %q, want vhost.internal", seenHost)
+	}
+
+	// Opt-in FollowRedirects follows to /final -> 200.
+	resp2, err := svc.Replay(context.Background(), flow, Edits{FollowRedirects: true})
+	if err != nil {
+		t.Fatalf("replay follow redirects: %v", err)
+	}
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("status with FollowRedirects = %d, want 200", resp2.StatusCode)
+	}
+}

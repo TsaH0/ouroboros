@@ -198,7 +198,7 @@ func (s *SQLiteStore) migrate() error {
 
 // --- Flows ---
 
-func (s *SQLiteStore) SaveFlow(_ context.Context, f *model.Flow) error {
+func (s *SQLiteStore) SaveFlow(ctx context.Context, f *model.Flow) error {
 	reqJSON, reqBody := marshalMessage(f.Request)
 	respJSON, respBody := marshalMessage(f.Response)
 	tagsJSON, _ := json.Marshal(f.Tags)
@@ -206,7 +206,7 @@ func (s *SQLiteStore) SaveFlow(_ context.Context, f *model.Flow) error {
 		tagsJSON = []byte("[]")
 	}
 
-	_, err := s.db.Exec(`INSERT OR REPLACE INTO flows (
+	_, err := s.db.ExecContext(ctx, `INSERT OR REPLACE INTO flows (
 		id, start_time, duration_ns, client_addr, server_addr,
 		scheme, host, port, state, error, scope_status,
 		tags, notes,
@@ -232,8 +232,8 @@ func (s *SQLiteStore) SaveFlow(_ context.Context, f *model.Flow) error {
 	return err
 }
 
-func (s *SQLiteStore) GetFlow(_ context.Context, id string) (*model.Flow, error) {
-	row := s.db.QueryRow(`SELECT
+func (s *SQLiteStore) GetFlow(ctx context.Context, id string) (*model.Flow, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT
 		id, start_time, duration_ns, client_addr, server_addr,
 		scheme, host, port, state, error, scope_status,
 		tags, notes,
@@ -251,23 +251,29 @@ func (s *SQLiteStore) GetFlow(_ context.Context, id string) (*model.Flow, error)
 	return f, nil
 }
 
-func (s *SQLiteStore) DeleteFlow(_ context.Context, id string) error {
-	_, err := s.db.Exec(`DELETE FROM flows WHERE id = ?`, id)
+func (s *SQLiteStore) DeleteFlow(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM flows WHERE id = ?`, id)
 	return err
 }
 
-func (s *SQLiteStore) ClearFlows(_ context.Context) error {
-	_, err := s.db.Exec(`DELETE FROM flows`)
+func (s *SQLiteStore) ClearFlows(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	// Also clean dependent analyses to avoid orphans.
-	_, _ = s.db.Exec(`DELETE FROM analyses`)
-	return nil
+	if _, err := tx.ExecContext(ctx, `DELETE FROM flows`); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM analyses`); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	return tx.Commit()
 }
 
-func (s *SQLiteStore) ListFlows(_ context.Context) ([]*model.Flow, error) {
-	rows, err := s.db.Query(`SELECT
+func (s *SQLiteStore) ListFlows(ctx context.Context) ([]*model.Flow, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT
 		id, start_time, duration_ns, client_addr, server_addr,
 		scheme, host, port, state, error, scope_status,
 		tags, notes,
@@ -292,8 +298,8 @@ func (s *SQLiteStore) ListFlows(_ context.Context) ([]*model.Flow, error) {
 
 // --- Scope rules ---
 
-func (s *SQLiteStore) LoadScopeRules(_ context.Context) ([]scope.Rule, error) {
-	rows, err := s.db.Query(`SELECT id, preset_id, kind, pattern, match_mode, action, enabled, priority, note, created_at, updated_at FROM scope_rules ORDER BY priority DESC, created_at`)
+func (s *SQLiteStore) LoadScopeRules(ctx context.Context) ([]scope.Rule, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, preset_id, kind, pattern, match_mode, action, enabled, priority, note, created_at, updated_at FROM scope_rules ORDER BY priority DESC, created_at`)
 	if err != nil {
 		return nil, err
 	}
@@ -315,8 +321,8 @@ func (s *SQLiteStore) LoadScopeRules(_ context.Context) ([]scope.Rule, error) {
 	return rules, rows.Err()
 }
 
-func (s *SQLiteStore) SaveScopeRule(_ context.Context, rule *scope.Rule) error {
-	_, err := s.db.Exec(`INSERT OR REPLACE INTO scope_rules (id, preset_id, kind, pattern, match_mode, action, enabled, priority, note, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+func (s *SQLiteStore) SaveScopeRule(ctx context.Context, rule *scope.Rule) error {
+	_, err := s.db.ExecContext(ctx, `INSERT OR REPLACE INTO scope_rules (id, preset_id, kind, pattern, match_mode, action, enabled, priority, note, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
 		rule.ID, rule.PresetID, rule.Kind, rule.Pattern, rule.MatchMode, rule.Action, boolToInt(rule.Enabled), rule.Priority, rule.Note,
 		rule.CreatedAt.UTC().Format(time.RFC3339Nano),
 		rule.UpdatedAt.UTC().Format(time.RFC3339Nano),
@@ -324,15 +330,15 @@ func (s *SQLiteStore) SaveScopeRule(_ context.Context, rule *scope.Rule) error {
 	return err
 }
 
-func (s *SQLiteStore) DeleteScopeRule(_ context.Context, id string) error {
-	_, err := s.db.Exec(`DELETE FROM scope_rules WHERE id = ?`, id)
+func (s *SQLiteStore) DeleteScopeRule(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM scope_rules WHERE id = ?`, id)
 	return err
 }
 
 // --- Scope presets ---
 
-func (s *SQLiteStore) ListScopePresets(_ context.Context) ([]scope.Preset, error) {
-	rows, err := s.db.Query(`SELECT id, name, created_at, updated_at FROM scope_presets ORDER BY created_at`)
+func (s *SQLiteStore) ListScopePresets(ctx context.Context) ([]scope.Preset, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, name, created_at, updated_at FROM scope_presets ORDER BY created_at`)
 	if err != nil {
 		return nil, err
 	}
@@ -351,8 +357,8 @@ func (s *SQLiteStore) ListScopePresets(_ context.Context) ([]scope.Preset, error
 	return presets, rows.Err()
 }
 
-func (s *SQLiteStore) SaveScopePreset(_ context.Context, p *scope.Preset) error {
-	_, err := s.db.Exec(
+func (s *SQLiteStore) SaveScopePreset(ctx context.Context, p *scope.Preset) error {
+	_, err := s.db.ExecContext(ctx, 
 		`INSERT OR REPLACE INTO scope_presets (id, name, created_at, updated_at) VALUES (?,?,?,?)`,
 		p.ID, p.Name,
 		p.CreatedAt.UTC().Format(time.RFC3339Nano),
@@ -361,13 +367,13 @@ func (s *SQLiteStore) SaveScopePreset(_ context.Context, p *scope.Preset) error 
 	return err
 }
 
-func (s *SQLiteStore) DeleteScopePreset(_ context.Context, id string) error {
-	_, err := s.db.Exec(`DELETE FROM scope_presets WHERE id = ?`, id)
+func (s *SQLiteStore) DeleteScopePreset(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM scope_presets WHERE id = ?`, id)
 	return err
 }
 
-func (s *SQLiteStore) LoadScopeRulesForPreset(_ context.Context, presetID string) ([]scope.Rule, error) {
-	rows, err := s.db.Query(
+func (s *SQLiteStore) LoadScopeRulesForPreset(ctx context.Context, presetID string) ([]scope.Rule, error) {
+	rows, err := s.db.QueryContext(ctx, 
 		`SELECT id, preset_id, kind, pattern, match_mode, action, enabled, priority, note, created_at, updated_at
 		 FROM scope_rules WHERE preset_id = ? ORDER BY priority DESC, created_at`,
 		presetID,
@@ -394,19 +400,19 @@ func (s *SQLiteStore) LoadScopeRulesForPreset(_ context.Context, presetID string
 
 // --- Recon ---
 
-func (s *SQLiteStore) SaveRecon(_ context.Context, summary *recon.ReconSummary) error {
+func (s *SQLiteStore) SaveRecon(ctx context.Context, summary *recon.ReconSummary) error {
 	summaryJSON, err := json.Marshal(summary)
 	if err != nil {
 		return fmt.Errorf("marshal recon summary: %w", err)
 	}
 	id := ulid.MustNewDefault(time.Now()).String()
-	_, err = s.db.Exec(`INSERT INTO recon_runs (id, target, created_at, summary_json) VALUES (?,?,?,?)`,
+	_, err = s.db.ExecContext(ctx, `INSERT INTO recon_runs (id, target, created_at, summary_json) VALUES (?,?,?,?)`,
 		id, summary.Target, summary.CreatedAt.UTC().Format(time.RFC3339Nano), string(summaryJSON))
 	return err
 }
 
-func (s *SQLiteStore) ListRecon(_ context.Context) ([]*recon.ReconSummary, error) {
-	rows, err := s.db.Query(`SELECT summary_json FROM recon_runs ORDER BY created_at DESC`)
+func (s *SQLiteStore) ListRecon(ctx context.Context) ([]*recon.ReconSummary, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT summary_json FROM recon_runs ORDER BY created_at DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -427,8 +433,8 @@ func (s *SQLiteStore) ListRecon(_ context.Context) ([]*recon.ReconSummary, error
 	return results, rows.Err()
 }
 
-func (s *SQLiteStore) GetRecon(_ context.Context, target string) (*recon.ReconSummary, error) {
-	row := s.db.QueryRow(`SELECT summary_json FROM recon_runs WHERE target = ? ORDER BY created_at DESC LIMIT 1`, target)
+func (s *SQLiteStore) GetRecon(ctx context.Context, target string) (*recon.ReconSummary, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT summary_json FROM recon_runs WHERE target = ? ORDER BY created_at DESC LIMIT 1`, target)
 	var raw string
 	if err := row.Scan(&raw); err == sql.ErrNoRows {
 		return nil, nil
@@ -444,30 +450,30 @@ func (s *SQLiteStore) GetRecon(_ context.Context, target string) (*recon.ReconSu
 
 // --- Technologies ---
 
-func (s *SQLiteStore) SaveTechnology(_ context.Context, runID string, t recon.Technology) error {
-	_, err := s.db.Exec(`INSERT INTO technologies (run_id, name, version, confidence, host, source) VALUES (?,?,?,?,?,?)`,
+func (s *SQLiteStore) SaveTechnology(ctx context.Context, runID string, t recon.Technology) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO technologies (run_id, name, version, confidence, host, source) VALUES (?,?,?,?,?,?)`,
 		runID, t.Name, t.Version, t.Confidence, t.Host, t.Source)
 	return err
 }
 
 // --- Vulnerabilities ---
 
-func (s *SQLiteStore) SaveVulnerability(_ context.Context, runID string, v recon.Vulnerability) error {
-	_, err := s.db.Exec(`INSERT INTO vulnerabilities (run_id, cve, title, severity, exploit_ref, source) VALUES (?,?,?,?,?,?)`,
+func (s *SQLiteStore) SaveVulnerability(ctx context.Context, runID string, v recon.Vulnerability) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO vulnerabilities (run_id, cve, title, severity, exploit_ref, source) VALUES (?,?,?,?,?,?)`,
 		runID, v.CVE, v.Title, v.Severity, v.ExploitRef, v.Source)
 	return err
 }
 
 // --- Analyses ---
 
-func (s *SQLiteStore) SaveAnalysis(_ context.Context, a *model.Analysis) error {
-	_, err := s.db.Exec(`INSERT INTO analyses (id, flow_id, kind, provider, model, summary, raw_json, created_at) VALUES (?,?,?,?,?,?,?,?)`,
+func (s *SQLiteStore) SaveAnalysis(ctx context.Context, a *model.Analysis) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO analyses (id, flow_id, kind, provider, model, summary, raw_json, created_at) VALUES (?,?,?,?,?,?,?,?)`,
 		a.ID, a.FlowID, a.Kind, a.Provider, a.Model, a.Summary, a.RawJSON, a.CreatedAt.UTC().Format(time.RFC3339Nano))
 	return err
 }
 
-func (s *SQLiteStore) ListAnalyses(_ context.Context, flowID string) ([]*model.Analysis, error) {
-	rows, err := s.db.Query(`SELECT id, flow_id, kind, provider, model, summary, raw_json, created_at FROM analyses WHERE flow_id = ? ORDER BY created_at`, flowID)
+func (s *SQLiteStore) ListAnalyses(ctx context.Context, flowID string) ([]*model.Analysis, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, flow_id, kind, provider, model, summary, raw_json, created_at FROM analyses WHERE flow_id = ? ORDER BY created_at`, flowID)
 	if err != nil {
 		return nil, err
 	}
@@ -488,14 +494,14 @@ func (s *SQLiteStore) ListAnalyses(_ context.Context, flowID string) ([]*model.A
 
 // --- Settings ---
 
-func (s *SQLiteStore) SaveSetting(_ context.Context, key, value string) error {
-	_, err := s.db.Exec(`INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)`, key, value)
+func (s *SQLiteStore) SaveSetting(ctx context.Context, key, value string) error {
+	_, err := s.db.ExecContext(ctx, `INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)`, key, value)
 	return err
 }
 
-func (s *SQLiteStore) GetSetting(_ context.Context, key string) (string, error) {
+func (s *SQLiteStore) GetSetting(ctx context.Context, key string) (string, error) {
 	var value string
-	err := s.db.QueryRow(`SELECT value FROM settings WHERE key = ?`, key).Scan(&value)
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, key).Scan(&value)
 	if err == sql.ErrNoRows {
 		return "", nil
 	}

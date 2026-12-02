@@ -3,36 +3,35 @@ package store
 import (
 	"context"
 	"sync"
-	"time"
-
-	"github.com/oklog/ulid/v2"
 
 	"github.com/TsaH0/ouroboros/internal/model"
 	"github.com/TsaH0/ouroboros/internal/recon"
 	"github.com/TsaH0/ouroboros/internal/scope"
 )
 
+const defaultMaxMemoryFlows = 10000
+
 // MemoryStore is a concurrency-safe in-memory implementation of Store.
 type MemoryStore struct {
-	mu    sync.RWMutex
-	flows []*model.Flow
-	byID  map[string]*model.Flow
+	mu       sync.RWMutex
+	maxFlows int
+	flows    []*model.Flow
+	byID     map[string]*model.Flow
 
-	rules   []scope.Rule
-	presets []scope.Preset
-	recons  map[string]*recon.ReconSummary
-	reconBy map[string]*recon.ReconSummary // target → summary
-	techs   []recon.Technology
-	vulns   []recon.Vulnerability
+	rules    []scope.Rule
+	presets  []scope.Preset
+	reconBy  map[string]*recon.ReconSummary // target → latest summary
+	techs    []recon.Technology
+	vulns    []recon.Vulnerability
 	analyses []model.Analysis
 	settings map[string]string
 }
 
-// NewMemoryStore creates a new MemoryStore.
+// NewMemoryStore creates a new MemoryStore bounded to defaultMaxMemoryFlows.
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
+		maxFlows: defaultMaxMemoryFlows,
 		byID:     make(map[string]*model.Flow),
-		recons:   make(map[string]*recon.ReconSummary),
 		reconBy:  make(map[string]*recon.ReconSummary),
 		settings: make(map[string]string),
 	}
@@ -54,6 +53,16 @@ func (s *MemoryStore) SaveFlow(_ context.Context, f *model.Flow) error {
 		}
 	} else {
 		s.flows = append(s.flows, f)
+		if s.maxFlows > 0 && len(s.flows) > s.maxFlows {
+			excess := len(s.flows) - s.maxFlows
+			for i := 0; i < excess; i++ {
+				delete(s.byID, s.flows[i].ID)
+			}
+			// Copy into a fresh slice so evicted pointers can be GC'd.
+			trimmed := make([]*model.Flow, s.maxFlows)
+			copy(trimmed, s.flows[excess:])
+			s.flows = trimmed
+		}
 	}
 	s.byID[f.ID] = f
 	return nil
@@ -96,6 +105,7 @@ func (s *MemoryStore) ClearFlows(_ context.Context) error {
 	defer s.mu.Unlock()
 	s.byID = make(map[string]*model.Flow)
 	s.flows = nil
+	s.analyses = nil
 	return nil
 }
 
@@ -188,8 +198,6 @@ func (s *MemoryStore) LoadScopeRulesForPreset(_ context.Context, presetID string
 func (s *MemoryStore) SaveRecon(_ context.Context, summary *recon.ReconSummary) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	id := ulid.MustNewDefault(time.Now()).String()
-	s.recons[id] = summary
 	s.reconBy[summary.Target] = summary
 	return nil
 }
@@ -197,8 +205,8 @@ func (s *MemoryStore) SaveRecon(_ context.Context, summary *recon.ReconSummary) 
 func (s *MemoryStore) ListRecon(_ context.Context) ([]*recon.ReconSummary, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	result := make([]*recon.ReconSummary, 0, len(s.recons))
-	for _, v := range s.recons {
+	result := make([]*recon.ReconSummary, 0, len(s.reconBy))
+	for _, v := range s.reconBy {
 		result = append(result, v)
 	}
 	return result, nil

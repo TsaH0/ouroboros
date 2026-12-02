@@ -8,21 +8,26 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/TsaH0/ouroboros/internal/model"
 	"github.com/TsaH0/ouroboros/internal/scope"
 )
 
+// DefaultMaxResponseBytes caps buffered replay responses to avoid OOM.
+const DefaultMaxResponseBytes = 10 << 20 // 10 MiB
+
 // ErrOutOfScope is returned when the target URL is not in scope.
 var ErrOutOfScope = errors.New("target is out of scope")
 
 // Edits holds user-modified fields for replaying a request.
 type Edits struct {
-	Method  string
-	URL     string
-	Headers map[string][]string
-	Body    []byte
+	Method          string
+	URL             string
+	Headers         map[string][]string
+	Body            []byte
+	FollowRedirects bool
 }
 
 // Service replays captured flows with optional modifications.
@@ -33,25 +38,43 @@ type Service interface {
 
 // HTTPService is the concrete implementation using net/http.
 type HTTPService struct {
-	client *http.Client
-	scope  scope.Service
+	client         *http.Client
+	noRedirect     *http.Client
+	scope          scope.Service
+	maxRespBytes   int64
 }
 
 // NewHTTPService creates a new HTTPService with an optional scope checker.
 // If sc is nil, scope enforcement is disabled.
 func NewHTTPService(sc scope.Service) *HTTPService {
+	tr := &http.Transport{
+		MaxIdleConns:          50,
+		MaxIdleConnsPerHost:   10,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+	}
 	return &HTTPService{
 		client: &http.Client{
-			Timeout: 30 * time.Second,
+			Transport: tr,
+			Timeout:   30 * time.Second,
 		},
-		scope: sc,
+		noRedirect: &http.Client{
+			Transport: tr,
+			Timeout:   30 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		scope:        sc,
+		maxRespBytes: DefaultMaxResponseBytes,
 	}
 }
 
 func (s *HTTPService) Replay(ctx context.Context, flow *model.Flow, edits Edits) (*model.Message, error) {
 	if s.scope != nil {
 		target := edits.URL
-		if target == "" && flow.Request != nil {
+		if target == "" && flow != nil && flow.Request != nil {
 			target = flow.Request.URL
 		}
 		if u, err := url.Parse(target); err == nil {
@@ -69,17 +92,17 @@ func (s *HTTPService) ReplayOverride(ctx context.Context, flow *model.Flow, edit
 
 func (s *HTTPService) replay(ctx context.Context, flow *model.Flow, edits Edits) (*model.Message, error) {
 	method := edits.Method
-	if method == "" && flow.Request != nil {
+	if method == "" && flow != nil && flow.Request != nil {
 		method = flow.Request.Method
 	}
 
 	urlStr := edits.URL
-	if urlStr == "" && flow.Request != nil {
+	if urlStr == "" && flow != nil && flow.Request != nil {
 		urlStr = flow.Request.URL
 	}
 
 	body := edits.Body
-	if body == nil && flow.Request != nil {
+	if body == nil && flow != nil && flow.Request != nil {
 		body = flow.Request.Body
 	}
 
@@ -88,20 +111,44 @@ func (s *HTTPService) replay(ctx context.Context, flow *model.Flow, edits Edits)
 		return nil, fmt.Errorf("create request: %w", err)
 	}
 
-	for k, vals := range edits.Headers {
-		req.Header[k] = vals
+	// Inherit original headers when edits.Headers is nil; clone slices so we
+	// never alias caller or flow maps.
+	srcHeaders := edits.Headers
+	if srcHeaders == nil && flow != nil && flow.Request != nil {
+		srcHeaders = flow.Request.Headers
 	}
-	if req.Header.Get("Content-Length") == "" && len(body) > 0 {
+	for k, vals := range srcHeaders {
+		if strings.EqualFold(k, "Host") {
+			if len(vals) > 0 && vals[0] != "" {
+				req.Host = vals[0]
+			}
+			continue
+		}
+		if strings.EqualFold(k, "Content-Length") {
+			// Let net/http compute the exact length of the edited body.
+			continue
+		}
+		req.Header[k] = append([]string(nil), vals...)
+	}
+	if len(body) > 0 {
 		req.ContentLength = int64(len(body))
 	}
 
-	resp, err := s.client.Do(req)
+	client := s.noRedirect
+	if edits.FollowRedirects || client == nil {
+		client = s.client
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("send request: %w", err)
 	}
 	defer resp.Body.Close()
 
-	respBody, err := io.ReadAll(resp.Body)
+	limit := s.maxRespBytes
+	if limit <= 0 {
+		limit = DefaultMaxResponseBytes
+	}
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, limit))
 	if err != nil {
 		return nil, fmt.Errorf("read response body: %w", err)
 	}
