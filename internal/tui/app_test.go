@@ -460,8 +460,11 @@ func TestColonCommandLsProjects(t *testing.T) {
 	app.commandInput.SetValue("ls")
 	updated, _ := app.Update(appKey("enter"))
 	app = updated.(*AppModel)
-	if !strings.Contains(app.activeProject, "alpha") || !strings.Contains(app.activeProject, "beta") {
-		t.Fatalf("ls result = %q, want alpha and beta", app.activeProject)
+	if !strings.Contains(app.toast, "alpha") || !strings.Contains(app.toast, "beta") {
+		t.Fatalf("ls toast = %q, want alpha and beta", app.toast)
+	}
+	if app.activeProject != "beta" {
+		t.Fatalf("activeProject = %q, want beta (unchanged by :ls)", app.activeProject)
 	}
 }
 

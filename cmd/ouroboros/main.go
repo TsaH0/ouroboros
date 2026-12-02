@@ -148,6 +148,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
+	app.SetProxyAddr(proxyServer.Addr)
 	fmt.Fprintf(os.Stderr, "proxy listening on %s\n", proxyServer.Addr)
 
 	// From here on the TUI owns the terminal: anything else that logs goes

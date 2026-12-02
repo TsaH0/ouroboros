@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"time"
 
 	"charm.land/bubbles/v2/help"
 	"charm.land/bubbles/v2/key"
@@ -69,6 +70,16 @@ type AppModel struct {
 	// Intercept queue tab (3) and floating editor.
 	interceptModel *InterceptModel
 	floating       workspace.View
+	// Burp/Caido top bar, help modal, and action feedback toast.
+	proxyAddr string
+	showHelp  bool
+	toast     string
+}
+
+// SetProxyAddr records the proxy listen address for the top and status bars.
+func (m *AppModel) SetProxyAddr(addr string) {
+	m.proxyAddr = addr
+	m.syncStatusBar()
 }
 
 // SetReconEngine sets the recon engine (called from main).
@@ -123,14 +134,26 @@ func (m *AppModel) Update(mgs tea.Msg) (tea.Model, tea.Cmd) {
 		m.ready = true
 		m.help.SetWidth(v.Width)
 		if m.ws != nil {
-			m.ws.Update(v)
+			m.ws.Update(tea.WindowSizeMsg{Width: v.Width, Height: max(6, v.Height-1)})
 		}
+		m.syncStatusBar()
 		return m, nil
 	case tea.KeyPressMsg:
 		// Ctrl+c is the only unconditional quit key.
 		if key.Matches(v, key.NewBinding(key.WithKeys("ctrl+c"))) {
 			m.quitting = true
 			return m, tea.Quit
+		}
+
+		// Clear transient toast on next keypress.
+		m.toast = ""
+
+		// Help cheat-sheet overlay takes priority.
+		if m.showHelp {
+			if key.Matches(v, key.NewBinding(key.WithKeys("?", "esc", "q"))) {
+				m.showHelp = false
+			}
+			return m, nil
 		}
 
 		// Confirm wipe overlay takes priority.
@@ -335,11 +358,13 @@ func (m *AppModel) Update(mgs tea.Msg) (tea.Model, tea.Cmd) {
 			replay = m.repeaterSvc.ReplayOverride
 		}
 		return m, func() tea.Msg {
+			start := time.Now()
 			resp, err := replay(context.Background(), v.flow, v.edits)
+			dur := time.Since(start)
 			if errors.Is(err, repeater.ErrOutOfScope) {
 				return repeaterScopeBlockMsg{origin: v.origin}
 			}
-			return repeaterResultMsg{resp: resp, err: err, origin: v.origin}
+			return repeaterResultMsg{resp: resp, err: err, duration: dur, origin: v.origin}
 		}
 	}
 
@@ -681,9 +706,17 @@ func (m *AppModel) handleGlobalKey(v tea.KeyPressMsg) (bool, tea.Cmd) {
 	case key.Matches(v, key.NewBinding(key.WithKeys("I"))):
 		// I: toggle intercept (pause matching flows for forward/drop/edit).
 		m.setInterceptEnabled(!m.interceptEnabled)
+		if m.interceptEnabled {
+			m.toast = "● Intercept ON — matching requests will pause in queue (3)"
+		} else {
+			m.toast = "○ Intercept OFF"
+		}
 		return true, nil
 	case key.Matches(v, key.NewBinding(key.WithKeys("3"))):
 		return true, m.openInterceptPane()
+	case key.Matches(v, key.NewBinding(key.WithKeys("?"))):
+		m.showHelp = true
+		return true, nil
 	}
 	return false, nil
 }
@@ -808,6 +841,7 @@ func (m *AppModel) executeCommand(input string) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.activeProject = name
+		m.toast = "✓ Saved project " + name
 		return m, nil
 
 	case "e":
@@ -847,10 +881,10 @@ func (m *AppModel) executeCommand(input string) (tea.Model, tea.Cmd) {
 		}
 		names, err := m.projectStore.List()
 		if err != nil || len(names) == 0 {
+			m.toast = "No saved projects yet (use :w <name>)"
 			return m, nil
 		}
-		// Display projects by setting activeProject to the list.
-		m.activeProject = strings.Join(names, ", ")
+		m.toast = "Projects: " + strings.Join(names, ", ")
 		return m, nil
 
 	case "clear":
@@ -883,8 +917,8 @@ func (m *AppModel) handleHistoryKey(v tea.KeyPressMsg) (bool, tea.Cmd) {
 	if _, ok := focused.View.(*HistoryModel); !ok {
 		return false, nil
 	}
-	// Skip history-specific keys when a Ctrl+w prefix is active.
-	if m.ws.WaitingForWindow() {
+	// Skip history-specific keys when a Ctrl+w prefix or search/preset input is active.
+	if m.ws.WaitingForWindow() || focused.View.IsEditing() {
 		return false, nil
 	}
 
@@ -948,6 +982,25 @@ func (m *AppModel) handleHistoryKey(v tea.KeyPressMsg) (bool, tea.Cmd) {
 			})
 		}
 		history.RefreshScopeBadges(m.scopeMgr)
+		if status == model.ScopeInScope {
+			m.toast = "✗ Excluded " + host + " from session scope"
+		} else {
+			m.toast = "✓ Included " + host + " in session scope"
+		}
+		return true, nil
+	case key.Matches(v, key.NewBinding(key.WithKeys("y"))):
+		focused := m.ws.FocusedPane()
+		if history, ok := focused.View.(*HistoryModel); ok {
+			if flow := history.SelectedFlow(); flow != nil {
+				if curl := buildCurlFromFlow(flow); curl != "" {
+					if err := copyToClipboard(curl); err != nil {
+						m.toast = "Clipboard unavailable in this terminal"
+					} else {
+						m.toast = "✓ Copied cURL for " + flow.Host
+					}
+				}
+			}
+		}
 		return true, nil
 	case key.Matches(v, key.NewBinding(key.WithKeys("f"))):
 		// Toggle scope filter: show all flows vs only in-scope.
@@ -994,6 +1047,14 @@ func (m *AppModel) openSelectedFlow(open func(*model.Flow) tea.Cmd) (bool, tea.C
 }
 
 func (m *AppModel) openScopePane() tea.Cmd {
+	if m.ws != nil && m.ws.Layout() != nil {
+		for _, p := range m.ws.Layout().Panes() {
+			if _, ok := p.View.(*scopeView); ok {
+				m.ws.FocusPane(p.ID)
+				return nil
+			}
+		}
+	}
 	scopeMgr := m.scopeMgr
 	if scopeMgr == nil {
 		scopeMgr = scope.NewManager(m.store)
@@ -1009,6 +1070,14 @@ func (m *AppModel) openScopePane() tea.Cmd {
 }
 
 func (m *AppModel) openReconPane() tea.Cmd {
+	if m.ws != nil && m.ws.Layout() != nil {
+		for _, p := range m.ws.Layout().Panes() {
+			if _, ok := p.View.(*reconView); ok {
+				m.ws.FocusPane(p.ID)
+				return nil
+			}
+		}
+	}
 	reconModel := NewReconModel(m.reconMgr, m.scopeMgr, m.width, m.height)
 	pane := m.ws.SplitHSplit(&reconView{
 		ReconModel: &reconModel,
@@ -1231,6 +1300,11 @@ func (m AppModel) View() tea.View {
 		statusBar = " " + strings.Join(parts, " | ")
 	}
 
+	// Help overlay.
+	if m.showHelp {
+		return tea.View{Content: m.renderHelpOverlay(), AltScreen: true}
+	}
+
 	// Wipe confirm takes highest priority.
 	if m.confirmWipe {
 		return tea.View{Content: m.renderConfirmWipe(), AltScreen: true}
@@ -1245,7 +1319,21 @@ func (m AppModel) View() tea.View {
 	}
 
 	if m.ws != nil {
+		m.syncStatusBar()
 		content := m.ws.View()
+		if m.toast != "" {
+			lines := strings.Split(content, "\n")
+			if len(lines) > 0 {
+				toastLine := lipgloss.NewStyle().
+					Width(m.width).
+					Background(lipgloss.Color("236")).
+					Foreground(lipgloss.Color(colGreen)).
+					Bold(true).
+					Render(" " + m.toast)
+				lines[len(lines)-1] = toastLine
+				content = strings.Join(lines, "\n")
+			}
+		}
 		if m.commandMode {
 			lines := strings.Split(content, "\n")
 			if len(lines) > 0 {
@@ -1315,6 +1403,7 @@ func (m AppModel) View() tea.View {
 			}
 			content = strings.Join(merged, "\n") + helpAndStatus
 		}
+		content = m.renderTopBar() + "\n" + content
 		return tea.View{Content: content, AltScreen: true}
 	}
 
@@ -1394,4 +1483,118 @@ func NewAppModel(s store.Store, p *proxy.Proxy, sc *scope.Manager) *AppModel {
 		help:         help.New(),
 		projectStore: ps,
 	}
+}
+
+func (m *AppModel) syncStatusBar() {
+	if m.ws == nil {
+		return
+	}
+	addr := m.proxyAddr
+	if addr == "" {
+		addr = "127.0.0.1:8080"
+	}
+	scopeInfo := "all hosts"
+	if m.scopeMgr != nil {
+		scopeInfo = fmt.Sprintf("%s (%d rules)", m.scopeMgr.ActivePresetName(), len(m.scopeMgr.Rules()))
+	}
+	m.ws.SetStatus(workspace.StatusBar{
+		ProxyStatus: addr,
+		ScopeInfo:   scopeInfo,
+	})
+}
+
+func (m AppModel) renderTopBar() string {
+	focusedTitle := ""
+	if m.ws != nil {
+		if fp := m.ws.FocusedPane(); fp != nil {
+			focusedTitle = fp.View.Title()
+		}
+	}
+	pausedCount := 0
+	if m.interceptModel != nil {
+		pausedCount = m.interceptModel.Len()
+	}
+
+	brand := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("255")).Background(lipgloss.Color(colAccent)).Render(" ◈ OUROBOROS ")
+	tab := func(num, name string, active bool) string {
+		label := fmt.Sprintf(" %s %s ", num, name)
+		if active {
+			return lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("255")).Background(lipgloss.Color("238")).Render(label)
+		}
+		return lipgloss.NewStyle().Foreground(lipgloss.Color("248")).Render(label)
+	}
+
+	interceptLabel := "Intercept"
+	if pausedCount > 0 {
+		interceptLabel = fmt.Sprintf("Intercept(%d)", pausedCount)
+	}
+
+	left := brand + " " +
+		tab("0", "History", focusedTitle == "HTTP History") +
+		tab("3", interceptLabel, focusedTitle == "Intercept") +
+		tab("4", "Scope", focusedTitle == "Scope") +
+		tab("5", "Recon", focusedTitle == "Recon")
+
+	var rightParts []string
+	if m.activeProject != "" {
+		rightParts = append(rightParts, lipgloss.NewStyle().Foreground(lipgloss.Color(colAccent)).Render("proj:"+m.activeProject))
+	}
+	if m.interceptEnabled {
+		rightParts = append(rightParts, lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("255")).Background(lipgloss.Color(colRed)).Render(" ● INTERCEPT ON "))
+	} else {
+		rightParts = append(rightParts, lipgloss.NewStyle().Foreground(lipgloss.Color(colMuted)).Render("○ intercept off"))
+	}
+	addr := m.proxyAddr
+	if addr == "" {
+		addr = ":8080"
+	}
+	rightParts = append(rightParts, lipgloss.NewStyle().Foreground(lipgloss.Color("248")).Render(addr+" "))
+	right := strings.Join(rightParts, " ")
+
+	gap := max(1, m.width-lipgloss.Width(left)-lipgloss.Width(right))
+	bar := left + strings.Repeat(" ", gap) + right
+	return lipgloss.NewStyle().Width(m.width).Background(lipgloss.Color("235")).Render(bar)
+}
+
+func (m AppModel) renderHelpOverlay() string {
+	title := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(colAccent)).Render("  ◈ Ouroboros — Keyboard Reference")
+	sec := func(name string) string {
+		return "\n  " + lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(colYellow)).Render(name) + "\n"
+	}
+	row := func(k, desc string) string {
+		return fmt.Sprintf("    %-16s %s\n", lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("255")).Render(k), desc)
+	}
+
+	var b strings.Builder
+	b.WriteString("\n" + title + "\n")
+	b.WriteString(sec("Navigation & Workspaces"))
+	b.WriteString(row("0 / 3 / 4 / 5", "Open or focus History / Intercept / Scope / Recon"))
+	b.WriteString(row("Ctrl+h/j/k/l", "Move focus between split panes"))
+	b.WriteString(row("Ctrl+w s / v", "Horizontal / vertical split; Ctrl+w c close; Ctrl+w o only"))
+	b.WriteString(row("?", "Toggle this keyboard reference"))
+
+	b.WriteString(sec("HTTP History (Burp/Caido Inspector)"))
+	b.WriteString(row("j / k", "Move selection (updates live Request/Response split preview)"))
+	b.WriteString(row("/", "Live search filter (host, path, method, status code; esc clears)"))
+	b.WriteString(row("v / tab", "Toggle live split preview / switch Request & Response preview tab"))
+	b.WriteString(row("Enter", "Open full-screen Flow Detail (tab: All/Req/Resp, p: pretty JSON)"))
+	b.WriteString(row("r", "Send selected flow to Repeater"))
+	b.WriteString(row("y", "Copy selected flow as a shell-safe cURL command"))
+	b.WriteString(row("s / f / p", "Toggle host scope / filter in-scope only / switch scope preset"))
+	b.WriteString(row("C / D", "Clear display (keep DB) / wipe persisted history (with confirm)"))
+
+	b.WriteString(sec("Intercept & Repeater"))
+	b.WriteString(row("I", "Toggle global request interception ON/OFF"))
+	b.WriteString(row("e / f / d", "Edit intercepted request / Forward / Drop"))
+	b.WriteString(row("i / esc", "Enter / exit INSERT mode in Repeater or Intercept editor"))
+	b.WriteString(row("enter / s / F5", "Send request in Repeater (F5 or Ctrl+J works in INSERT mode)"))
+	b.WriteString(row("R / p / y", "Toggle Follow Redirects / Pretty JSON / Copy edited cURL"))
+
+	b.WriteString(sec("Projects & Command Bar"))
+	b.WriteString(row("N / P", "New project / Switch saved project"))
+	b.WriteString(row(":w / :e / :ls", "Save project / Load project / List saved projects"))
+	b.WriteString(row(":clear / :wipe", "Clear display / Wipe SQLite history; :q quit"))
+
+	b.WriteString("\n  " + lipgloss.NewStyle().Foreground(lipgloss.Color(colMuted)).Render("Press ?, esc, or q to close"))
+	return b.String()
 }
