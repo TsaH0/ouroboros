@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -105,16 +106,21 @@ func TestProxyCloseUnblocksPendingIntercept(t *testing.T) {
 	}
 }
 
-func TestReadBodyBounded(t *testing.T) {
-	data, truncated, err := readBodyBounded(strings.NewReader("abcdefghij"), 5)
+func TestReadBodyPrefix(t *testing.T) {
+	src := strings.NewReader("abcdefghij")
+	head, truncated, err := readBodyPrefix(src, 5)
 	if err != nil {
-		t.Fatalf("readBodyBounded: %v", err)
+		t.Fatalf("readBodyPrefix: %v", err)
 	}
 	if !truncated {
 		t.Fatal("expected truncated=true")
 	}
-	if string(data) != "abcde" {
-		t.Fatalf("data = %q, want abcde", string(data))
+	if got := string(captured(head, truncated, 5)); got != "abcde" {
+		t.Fatalf("captured = %q, want abcde", got)
+	}
+	full, _ := io.ReadAll(forwardBody(head, truncated, src))
+	if string(full) != "abcdefghij" {
+		t.Fatalf("forwarded = %q, want the whole body", full)
 	}
 }
 

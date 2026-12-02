@@ -2,7 +2,6 @@ package proxy
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/tls"
 	"fmt"
@@ -134,13 +133,17 @@ func (p *Proxy) mitmConnect(w http.ResponseWriter, r *http.Request, flow *model.
 		subFlowID := newULID()
 		reqHost := host
 
-		// Read request body with memory bound.
-		reqBody, _, readErr := readBodyBounded(req.Body, p.bodyLimit())
-		req.Body.Close()
+		// Capture at most limit bytes. A longer body keeps its unread rest in
+		// req.Body, which is streamed upstream and drained by req.Body.Close()
+		// before the next keep-alive request is read.
+		limit := p.bodyLimit()
+		reqHead, reqTruncated, readErr := readBodyPrefix(req.Body, limit)
 		if readErr != nil {
+			req.Body.Close()
 			writeMITMError(bw, http.StatusBadRequest, "failed to read request body")
 			break
 		}
+		reqBody := captured(reqHead, reqTruncated, limit)
 
 		reqMsg := &model.Message{
 			Method:      req.Method,
@@ -204,7 +207,7 @@ func (p *Proxy) mitmConnect(w http.ResponseWriter, r *http.Request, flow *model.
 					subFlow.Request.Headers = edited.Headers
 				}
 				if edited.Body != nil {
-					reqBody = edited.Body
+					reqHead, reqTruncated = edited.Body, false
 					subFlow.Request.Body = edited.Body
 				}
 			}
@@ -230,8 +233,9 @@ func (p *Proxy) mitmConnect(w http.ResponseWriter, r *http.Request, flow *model.
 		}
 
 		// Forward upstream.
-		outReq, err := http.NewRequestWithContext(r.Context(), req.Method, targetURL.String(), bytes.NewReader(reqBody))
+		outReq, err := http.NewRequestWithContext(r.Context(), req.Method, targetURL.String(), forwardBody(reqHead, reqTruncated, req.Body))
 		if err != nil {
+			req.Body.Close()
 			subFlow.Error = err.Error()
 			subFlow.State = model.FlowFailed
 			p.finalizeFlow(subFlow, nil)
@@ -240,11 +244,16 @@ func (p *Proxy) mitmConnect(w http.ResponseWriter, r *http.Request, flow *model.
 		}
 		copyHeaders(outReq.Header, req.Header)
 		removeHopHeaders(outReq.Header)
-		outReq.ContentLength = int64(len(reqBody))
+		outReq.ContentLength = int64(len(reqHead))
+		if reqTruncated {
+			// Streamed on unchanged: keep the client's declared length (-1 = chunked).
+			outReq.ContentLength = req.ContentLength
+		}
 		outReq.RequestURI = ""
 
 		resp, err := p.transport.RoundTrip(outReq)
 		if err != nil {
+			req.Body.Close()
 			subFlow.Error = err.Error()
 			subFlow.State = model.FlowFailed
 			p.finalizeFlow(subFlow, nil)
@@ -252,9 +261,11 @@ func (p *Proxy) mitmConnect(w http.ResponseWriter, r *http.Request, flow *model.
 			break
 		}
 
-		respBody, _, respReadErr := readBodyBounded(resp.Body, p.bodyLimit())
-		resp.Body.Close()
+		upstreamBody := resp.Body
+		respHead, respTruncated, respReadErr := readBodyPrefix(upstreamBody, limit)
 		if respReadErr != nil {
+			upstreamBody.Close()
+			req.Body.Close()
 			subFlow.Error = respReadErr.Error()
 			subFlow.State = model.FlowFailed
 			p.finalizeFlow(subFlow, nil)
@@ -266,7 +277,7 @@ func (p *Proxy) mitmConnect(w http.ResponseWriter, r *http.Request, flow *model.
 			StatusCode:  resp.StatusCode,
 			HTTPVersion: formatHTTPVersion(resp.ProtoMajor, resp.ProtoMinor),
 			Headers:     cloneHeaders(resp.Header),
-			Body:        respBody,
+			Body:        captured(respHead, respTruncated, limit),
 		}
 
 		subFlow.Response = respMsg
@@ -278,12 +289,26 @@ func (p *Proxy) mitmConnect(w http.ResponseWriter, r *http.Request, flow *model.
 		resp.Proto = "HTTP/1.1"
 		resp.ProtoMajor = 1
 		resp.ProtoMinor = 1
-		resp.TransferEncoding = nil
-		resp.ContentLength = int64(len(respBody))
 		resp.Header.Del("Transfer-Encoding")
-		resp.Header.Set("Content-Length", strconv.FormatInt(resp.ContentLength, 10))
-		resp.Body = io.NopCloser(bytes.NewReader(respBody))
-		if err := resp.Write(bw); err != nil {
+		resp.TransferEncoding = nil
+		if !respTruncated || resp.ContentLength < 0 {
+			if respTruncated {
+				// Length unknown and too large to buffer: re-frame as chunked.
+				resp.TransferEncoding = []string{"chunked"}
+				resp.ContentLength = -1
+				resp.Header.Del("Content-Length")
+			} else {
+				resp.ContentLength = int64(len(respHead))
+			}
+		}
+		if resp.ContentLength >= 0 {
+			resp.Header.Set("Content-Length", strconv.FormatInt(resp.ContentLength, 10))
+		}
+		resp.Body = io.NopCloser(forwardBody(respHead, respTruncated, upstreamBody))
+		writeErr := resp.Write(bw)
+		upstreamBody.Close()
+		req.Body.Close()
+		if writeErr != nil {
 			break
 		}
 		if err := bw.Flush(); err != nil {

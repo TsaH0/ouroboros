@@ -43,7 +43,11 @@ func (c *Cache) Get(target string) (*ReconSummary, bool) {
 	}
 	if c.ttl > 0 && time.Since(entry.storedAt) > c.ttl {
 		c.mu.Lock()
-		delete(c.results, target)
+		// Re-check under the write lock: a Set between RUnlock and Lock may
+		// have stored a fresh entry that must not be deleted.
+		if cur, ok := c.results[target]; ok && time.Since(cur.storedAt) > c.ttl {
+			delete(c.results, target)
+		}
 		c.mu.Unlock()
 		return nil, false
 	}

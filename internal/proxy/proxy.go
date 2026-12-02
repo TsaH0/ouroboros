@@ -67,11 +67,13 @@ func New(s store.Store, p *tea.Program, sc scope.Service, is intercept.Service) 
 		store: s,
 		scope: sc,
 		transport: &http.Transport{
-			MaxIdleConns:          100,
-			MaxIdleConnsPerHost:   10,
-			IdleConnTimeout:       90 * time.Second,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ResponseHeaderTimeout: 30 * time.Second,
+			MaxIdleConns:        100,
+			MaxIdleConnsPerHost: 10,
+			IdleConnTimeout:     90 * time.Second,
+			TLSHandshakeTimeout: 10 * time.Second,
+			// Generous: slow endpoints and time-based payloads (sleep(30))
+			// must not be cut off by the proxy.
+			ResponseHeaderTimeout: 2 * time.Minute,
 			DisableCompression:    true,
 			ForceAttemptHTTP2:     false,
 		},
@@ -129,18 +131,37 @@ func (p *Proxy) bodyLimit() int64 {
 	return DefaultMaxBodyBytes
 }
 
-func readBodyBounded(r io.Reader, limit int64) ([]byte, bool, error) {
+// readBodyPrefix reads at most limit+1 bytes of r so the proxy never buffers an
+// unbounded body. When the body is longer than limit, truncated is true and the
+// rest is still unread in r: the caller records captured(head, ...) in the flow
+// but forwards forwardBody(head, ...), so the peer still receives every byte.
+func readBodyPrefix(r io.Reader, limit int64) (head []byte, truncated bool, err error) {
 	if r == nil {
 		return nil, false, nil
 	}
-	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	head, err = io.ReadAll(io.LimitReader(r, limit+1))
 	if err != nil {
 		return nil, false, err
 	}
-	if int64(len(data)) > limit {
-		return data[:limit], true, nil
+	return head, int64(len(head)) > limit, nil
+}
+
+// captured is the part of a body read by readBodyPrefix that is kept in the
+// flow record: at most limit bytes.
+func captured(head []byte, truncated bool, limit int64) []byte {
+	if truncated {
+		return head[:limit]
 	}
-	return data, false, nil
+	return head
+}
+
+// forwardBody is the full body to pass on: the bytes already read followed by
+// the unread rest when the body was longer than the capture limit.
+func forwardBody(head []byte, truncated bool, rest io.Reader) io.Reader {
+	if truncated {
+		return io.MultiReader(bytes.NewReader(head), rest)
+	}
+	return bytes.NewReader(head)
 }
 
 // waitForIntercept pauses a request until the UI forwards/drops it, the client
@@ -177,8 +198,10 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	flowID := newULID()
 
-	reqBody, _, err := readBodyBounded(r.Body, p.bodyLimit())
-	r.Body.Close()
+	// The server closes r.Body after the handler returns. It stays open until
+	// then because a body over the capture limit is streamed on from it.
+	limit := p.bodyLimit()
+	reqHead, reqTruncated, err := readBodyPrefix(r.Body, limit)
 	if err != nil {
 		http.Error(w, "failed to read request body", http.StatusInternalServerError)
 		return
@@ -189,7 +212,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		URL:         r.URL.String(),
 		HTTPVersion: formatHTTPVersion(r.ProtoMajor, r.ProtoMinor),
 		Headers:     cloneHeaders(r.Header),
-		Body:        reqBody,
+		Body:        captured(reqHead, reqTruncated, limit),
 	}
 
 	flow := &model.Flow{
@@ -244,7 +267,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			if edited.Body != nil {
 				flow.Request.Body = edited.Body
-				reqBody = edited.Body
+				reqHead, reqTruncated = edited.Body, false
 			}
 		}
 	}
@@ -261,13 +284,17 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// The body may have been edited while intercepted, so its length comes
 	// from the bytes actually sent, not from the client's original request.
-	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL.String(), bytes.NewReader(reqBody))
+	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL.String(), forwardBody(reqHead, reqTruncated, r.Body))
 	if err != nil {
 		flow.Error = err.Error()
 		flow.State = model.FlowFailed
 		p.finalizeFlow(flow, nil)
 		http.Error(w, "failed to create upstream request", http.StatusInternalServerError)
 		return
+	}
+	if reqTruncated {
+		// Streamed on unchanged: keep the client's declared length (-1 = chunked).
+		outReq.ContentLength = r.ContentLength
 	}
 	copyHeaders(outReq.Header, r.Header)
 	removeHopHeaders(outReq.Header)
@@ -283,7 +310,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 
-	respBody, _, err := readBodyBounded(resp.Body, p.bodyLimit())
+	respHead, respTruncated, err := readBodyPrefix(resp.Body, limit)
 	if err != nil {
 		flow.Error = err.Error()
 		flow.State = model.FlowFailed
@@ -296,7 +323,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		StatusCode:  resp.StatusCode,
 		HTTPVersion: formatHTTPVersion(resp.ProtoMajor, resp.ProtoMinor),
 		Headers:     cloneHeaders(resp.Header),
-		Body:        respBody,
+		Body:        captured(respHead, respTruncated, limit),
 	}
 
 	flow.Response = respMsg
@@ -308,7 +335,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	copyHeaders(outHeaders, resp.Header)
 	removeHopHeaders(outHeaders)
 	w.WriteHeader(resp.StatusCode)
-	_, _ = w.Write(respBody)
+	_, _ = io.Copy(w, forwardBody(respHead, respTruncated, resp.Body))
 }
 
 func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
