@@ -10,43 +10,77 @@
  \___/\____/\___/\____/_//_/\___|
 ```
 
-**Terminal-first HTTP intercepting proxy and security workbench.**
+**Terminal-native HTTP/HTTPS MITM intercepting proxy, Burp/Caido-style TUI workbench, and MCP server for authorized security testing.**
 
 [![Go](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go)](https://go.dev/)
 [![Release](https://img.shields.io/github/v/release/TsaH0/ouroboros)](https://github.com/TsaH0/ouroboros/releases)
+[![MCP](https://img.shields.io/badge/MCP-Read--Only%20Server-6C47FF)](https://modelcontextprotocol.io)
 
 </div>
 
-## What it does
+---
 
-Ouroboros captures HTTP/HTTPS traffic, lets you inspect and edit requests, and replays them from one terminal UI. It stores traffic locally in SQLite and keeps scope controls close to every action.
+## Overview
 
-- HTTP and HTTPS MITM proxy on `127.0.0.1:8080`
-- HTTP History with all-traffic recording and scope filtering
-- Intercept Queue (`3`) with editable floating request editor
-- Request Repeater with method, URL, headers, and body editing
-- Scope rules and named presets
-- Project save/load for engagement scope
-- Recon providers: `subfinder`, `gau`, `waybackurls`, `whatweb`, `searchsploit`
-- SQLite WAL persistence at `~/.config/ouroboros/ouroboros.db`
-- **MCP server** (`ouroboros mcp`) that gives any LLM agent read-only, scope-aware access to captured traffic for bug bounty triage
-- Optional Ouroboros Advisor skill for offline traffic triage through `query.sh`
+Ouroboros brings the core workflow of **Burp Suite** and **Caido** into a fast, keyboard-driven terminal UI with zero JVM overhead and a local SQLite WAL traffic store. Capture HTTP/HTTPS traffic, search and inspect live Request/Response pairs, pause and modify requests in-flight, replay with a side-by-side Repeater, run modular recon pipelines, and connect any MCP-compatible LLM agent for read-only, scope-aware bug bounty triage.
 
-## Install
+### Highlights
 
-Requires Go 1.26+.
+- **HTTP/HTTPS MITM Proxy** (`127.0.0.1:8080`) with dynamic ECDSA leaf certificates, a bounded CA-scoped LRU cert cache, 10 MiB body capture caps, and clean graceful shutdown
+- **Burp/Caido-Style TUI Workbench** built on Bubble Tea v2 & Lip Gloss v2:
+  - Persistent top navigation bar (`[0] History`, `[3] Intercept`, `[4] Scope`, `[5] Recon`) with live intercept badge and proxy address
+  - **HTTP History** with real-time search (`/`), live side-by-side Request/Response split preview (`v`), response size & timing columns, and one-key cURL copy (`y`)
+  - **Flow Detail Inspector** with All/Request/Response tabs, syntax-highlighted headers, automatic gzip decompression, pretty/raw JSON toggle (`p`), and safe hex previews for binary payloads
+  - **Intercept Queue (`3`)** with floating request editor (`e`), forward (`f`), drop (`d`), and in-insert forward (`F5` / `Ctrl+J`)
+  - **Side-by-Side Repeater (`r`)** with Request/Response split layout, latency & size badges, `Host` header override support, opt-in Follow Redirects (`R`), and scope enforcement
+  - **Interactive Keyboard Reference (`?`)** and action toast notifications
+- **Scope & Project Management**: Host/path/URL/wildcard/regex rules, named presets, session-only toggles (`s`), and vim-style project persistence (`:w`, `:e`, `:ls`, `N`, `P`)
+- **Modular Recon Engine**: Concurrent provider pipeline (`subfinder`, `gau`, `waybackurls`, `whatweb`, `searchsploit`) with TTL-bounded caching and scope filtering
+- **Read-Only MCP Server (`ouroboros mcp`)**: Progressive 5-layer bug bounty triage over stdio for Claude Code, Cursor, Gemini CLI, and other MCP clients
+
+---
+
+## Architecture
+
+```text
+Browser / CLI Tool
+       │  HTTP / HTTPS (CONNECT + dynamic ECDSA MITM)
+       ▼
+┌──────────────────────────────────────────────────────────┐
+│  internal/proxy   (bounded body reads, LRU cert cache)   │
+└──────────┬─────────────────────────────────┬─────────────┘
+           │ live events                     │ WAL writes
+           ▼                                 ▼
+┌─────────────────────────┐     ┌──────────────────────────┐
+│  internal/tui           │     │  SQLite WAL              │
+│  History · Intercept    │◄───►│  ~/.config/ouroboros/    │
+│  Repeater · Scope ·     │     │    ouroboros.db          │
+│  Recon · Help (?)       │     └────────────┬─────────────┘
+└─────────────────────────┘                  │ query_only
+                                             ▼
+                                ┌──────────────────────────┐
+                                │  ouroboros mcp (stdio)   │
+                                │  Read-only LLM triage    │
+                                └──────────────────────────┘
+```
+
+---
+
+## Installation
+
+Requires **Go 1.26+**.
 
 ```sh
 go install github.com/TsaH0/ouroboros/cmd/ouroboros@latest
 ```
 
-Ensure `$GOBIN` (normally `$(go env GOPATH)/bin`) is in `PATH`, then run:
+Ensure `$GOBIN` (typically `$(go env GOPATH)/bin`) is in your `PATH`, then launch:
 
 ```sh
 ouroboros
 ```
 
-Or download source:
+Or build from source:
 
 ```sh
 git clone https://github.com/TsaH0/ouroboros.git
@@ -55,151 +89,155 @@ make build
 ./bin/ouroboros
 ```
 
-## HTTPS setup
+### CLI Flags
 
-Generate the Ouroboros CA certificate:
+| Flag | Default | Description |
+|---|---|---|
+| `--proxy-addr` | `:8080` | Proxy listen address |
+| `--db` | `~/.config/ouroboros/ouroboros.db` | SQLite database path (also `$OUROBOROS_DB`) |
+| `--memory` | `false` | Use bounded in-memory store instead of SQLite |
+| `--install-ca` | `false` | Print the local CA certificate PEM to stdout |
+| `--install-skill` | `false` | Install the offline Advisor skill (`--skill-dir` to customize) |
+
+---
+
+## HTTPS Setup
+
+Export the generated Ouroboros root CA certificate:
 
 ```sh
 ouroboros --install-ca > /tmp/ouroboros-ca.pem
 ```
 
-Install `/tmp/ouroboros-ca.pem` into your OS/browser trust store. On Arch Linux, OS trust uses:
+Trust `/tmp/ouroboros-ca.pem` in your OS or browser certificate store:
 
-```sh
-sudo cp /tmp/ouroboros-ca.pem /etc/ca-certificates/trust-source/anchors/ouroboros.crt
-sudo update-ca-trust
-```
+- **Debian / Ubuntu**:
+  ```sh
+  sudo cp /tmp/ouroboros-ca.pem /usr/local/share/ca-certificates/ouroboros.crt
+  sudo update-ca-certificates
+  ```
+- **Arch Linux**:
+  ```sh
+  sudo cp /tmp/ouroboros-ca.pem /etc/ca-certificates/trust-source/anchors/ouroboros.crt
+  sudo update-ca-trust
+  ```
+- **Firefox / Chromium**: Import `/tmp/ouroboros-ca.pem` under Authorities in browser certificate settings.
 
-Firefox and Chromium-based browsers may need separate certificate-store configuration. Never share the generated CA private key.
+Point your browser or tool (`HTTPS_PROXY=http://127.0.0.1:8080`) at `127.0.0.1:8080`. Never share the private key stored at `~/.config/ouroboros/ca-key.pem`.
 
-Set browser proxy to `127.0.0.1:8080`, then browse. Ouroboros records flows automatically.
+---
 
-## MCP server (LLM agents)
+## TUI Keyboard Reference
 
-`ouroboros mcp` runs a [Model Context Protocol](https://modelcontextprotocol.io) server over stdio. Any MCP client (Claude Code, Claude Desktop, Cursor, Gemini CLI and others) can then triage captured traffic. The server reads the same SQLite database as the proxy, so you can run it while Ouroboros is capturing.
+Press `?` at any time inside Ouroboros to open the interactive cheat sheet.
 
-```sh
-claude mcp add ouroboros -- ouroboros mcp            # Claude Code
-claude mcp add ouroboros -- ouroboros mcp --db ./engagement.db
-```
-
-Generic client config:
-
-```json
-{ "mcpServers": { "ouroboros": { "command": "ouroboros", "args": ["mcp"] } } }
-```
-
-**Tools** (all read-only, organized as progressive layers):
-
-| Layer | Tools |
-|---|---|
-| 1 Survey | `overview`, `list_hosts`, `list_scope` |
-| 2 Map | `search_flows`, `list_endpoints`, `list_parameters` (parameter names tagged as IDOR, SSRF/redirect, privilege, file-inclusion or credential candidates) |
-| 3 Triage | `triage_summary`, `triage` (injection payloads, risky params, 5xx, auth, sensitive paths) |
-| 4 Inspect | `get_flow`, `get_flow_body` (paged; binary bodies as base64), `export_curl`, `compare_flows` (structured diff for proving IDOR/authz bugs) |
-| 5 Review | `list_analyses` |
-
-**Resources:** `ouroboros://methodology/*` (methodology, 404 fingerprinting, 7-question validation gate, exploit lookup, recon pipeline) and `ouroboros://recon/*` (per-phase recon references).
-
-**Prompts:** `hunt` (scope-first triage of one target), `validate_finding`, `write_report`.
-
-Safety properties:
-
-- **No writes:** the connection is `query_only`, so the server can't modify the database.
-- **No network:** the server never sends traffic. Replaying requests stays with you, after you've checked scope.
-- **No SQL injection:** every argument is a bound parameter.
-- **Bounded output:** results are paged and body sizes are capped.
-- **Credentials redacted by default:** `Authorization`, `Cookie`, API-key headers and similar are redacted. `export_curl` swaps them for `$OUROBOROS_*` shell variables so session tokens don't end up in model context. Pass `include_credentials: true` to opt out.
-- **Untrusted content is labelled:** the server tells agents that captured bodies are untrusted data, which helps against prompt injection from target responses.
-
-Run `ouroboros mcp --help` for flags. `OUROBOROS_DB` overrides the default database path for both the proxy and the MCP server.
-
-## Advisor skill
-
-The MCP server above is the recommended integration. The skill remains for agents without MCP support.
-
-
-Go installs binaries, not agent skills. Ouroboros therefore does **not** silently write files into a user's home directory during normal startup. Install skill explicitly:
-
-```sh
-ouroboros --install-skill
-```
-
-Default destination:
-
-```text
-~/.agents/skills/ouroboros-advisor/
-├── SKILL.md
-├── scripts/query.sh
-└── references/
-    ├── subdomain-enum.md
-    ├── http-probing-and-fingerprinting.md
-    ├── url-and-endpoint-discovery.md
-    ├── parameter-and-content-discovery.md
-    ├── vuln-scanning.md
-    └── reporting.md
-```
-
-Custom destination:
-
-```sh
-ouroboros --install-skill --skill-dir ~/.gemini/antigravity-cli/skills/ouroboros-advisor
-```
-
-The skill reads local database only. It requires `sqlite3`; `jq` is useful for JSON output:
-
-```sh
-sudo pacman -S sqlite jq
-bash ~/.agents/skills/ouroboros-advisor/scripts/query.sh overview
-bash ~/.agents/skills/ouroboros-advisor/scripts/query.sh hosts
-bash ~/.agents/skills/ouroboros-advisor/scripts/query.sh triage
-bash ~/.agents/skills/ouroboros-advisor/scripts/query.sh flow <flow-id>
-```
-
-Use `OUROBOROS_DB=/path/to/ouroboros.db` to inspect another database.
-
-## TUI quick reference
+### Navigation & Workspaces
 
 | Key | Action |
 |---|---|
-| `0` | HTTP History |
-| `3` | Intercept Queue |
-| `4` | Scope manager |
-| `5` | Recon |
-| `I` | Toggle interception |
-| `enter` | Open selected flow |
-| `r` | Open Repeater |
-| `s` | Toggle selected host scope in current session |
-| `f` | Filter history to in-scope flows |
-| `a` | Add scope rule |
-| `C` | Clear displayed history, keep database |
-| `D` | Wipe persisted history after confirmation |
-| `q` / `esc` | Back or close floating pane |
+| `0` / `3` / `4` / `5` | Open or focus HTTP History / Intercept Queue / Scope / Recon |
+| `Ctrl+h` / `j` / `k` / `l` | Move focus between split panes |
+| `Ctrl+w` then `s` / `v` / `c` / `o` | Horizontal split / Vertical split / Close pane / Only focused pane |
+| `I` | Toggle global request interception ON/OFF |
+| `:` | Open vim-style command bar (`:w`, `:e`, `:ls`, `:clear`, `:wipe`, `:q`) |
+| `N` / `P` | Create new project / Open project switcher |
+| `?` | Toggle keyboard reference overlay |
 
-Intercept workflow: press `I`, open queue with `3`, select flow, press `enter`, edit with `e`, then `f` to forward or `d` to drop. Paste works with bracketed terminal paste (`Ctrl+Shift+V`, terminal-dependent).
+### HTTP History & Inspector
 
-## Scope safety
+| Key | Action |
+|---|---|
+| `j` / `k` | Navigate flows (updates live Request/Response split preview) |
+| `/` | Live search filter across host, path, method, and status code (`Esc` clears) |
+| `v` / `Tab` | Toggle live split preview / Switch Request & Response preview tab |
+| `Enter` | Open full-screen Flow Detail (`Tab` cycles All/Req/Resp, `p` toggles JSON pretty-print) |
+| `r` | Send selected flow to side-by-side Repeater |
+| `y` | Copy selected flow as a shell-safe `curl` command |
+| `s` / `f` / `p` | Toggle host scope (session) / Filter in-scope only / Switch scope preset |
+| `C` / `D` | Clear display (keeps DB) / Wipe persisted history (with confirmation) |
 
-Scope defaults to all hosts so traffic remains visible. Repeater enforces scope before sending. Use `4` to create explicit host, path, URL, wildcard, or regex rules. `s` in History is an in-memory session toggle; use `a` in Scope when you want a persisted rule.
+### Intercept & Repeater
 
-Only test systems you own or have permission to test. PortSwigger Web Security Academy labs are suitable authorized targets.
+| Key | Action |
+|---|---|
+| `e` / `i` | Enter INSERT mode to edit request fields (`Esc` returns to NORMAL) |
+| `f` / `d` | Forward or Drop an intercepted request (`F5` / `Ctrl+J` forwards from INSERT mode) |
+| `Enter` / `s` / `F5` | Send request in Repeater (`F5` / `Ctrl+J` works while in INSERT mode) |
+| `R` / `p` / `y` | Toggle Follow Redirects / Toggle JSON pretty-print / Copy edited request as `curl` |
 
-## Data and privacy
+---
 
-- Database: `~/.config/ouroboros/ouroboros.db`
-- CA: `~/.config/ouroboros/ca.pem`
-- No cloud service required for proxy, storage, scope, or triage
-- Captured cookies, authorization headers, and request bodies may contain secrets; protect the database
+## MCP Server (`ouroboros mcp`)
+
+`ouroboros mcp` exposes captured traffic and recon results over the [Model Context Protocol](https://modelcontextprotocol.io) (stdio) so LLM agents can assist with bug bounty triage without touching target networks.
+
+```sh
+# Claude Code
+claude mcp add ouroboros -- ouroboros mcp
+claude mcp add ouroboros -- ouroboros mcp --db ./engagement.db
+```
+
+Generic MCP client config:
+
+```json
+{
+  "mcpServers": {
+    "ouroboros": {
+      "command": "ouroboros",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+### Tools (Progressive Read-Only Layers)
+
+| Layer | Tools | Purpose |
+|---|---|---|
+| **1 Survey** | `overview`, `list_hosts`, `list_scope` | Project snapshot, host volume/errors, and active scope rules |
+| **2 Map** | `search_flows`, `list_endpoints`, `list_parameters`, `list_recon` | Attack-surface mapping, nested JSON/query/form parameter risk tagging, and stored recon runs |
+| **3 Triage** | `triage_summary`, `triage` | Single-pass classification across `injection`, `risky_params`, `server_errors`, `auth`, `sensitive_paths`, and `security_headers` (CORS/cookies/banners) |
+| **4 Inspect** | `get_flow`, `get_flow_body`, `export_curl`, `compare_flows` | Paged body inspection, redacted `$OUROBOROS_*` cURL export, and structured header/body/timing diffs for IDOR & blind timing checks |
+| **5 Review** | `list_analyses` | Stored AI analyses with high-impact class filtering |
+
+**Resources & Prompts:** `ouroboros://methodology/*` (methodology, 404 fingerprinting, 7-question validation gate, exploit lookup, recon pipeline), `ouroboros://recon/*`, and guided prompts (`hunt`, `validate_finding`, `write_report`).
+
+### Safety Guarantees
+
+- **Strict read-only SQLite** (`query_only(1)`) — cannot modify the database
+- **Zero network I/O** — never replays or sends requests to targets
+- **Parameterized SQL** — every filter argument is bound
+- **Credential redaction by default** — `Authorization`, `Cookie`, and API key headers are redacted (`export_curl` emits `$OUROBOROS_*` env vars unless `include_credentials: true`)
+- **Bounded output** — paged results and capped body views prevent context flooding
+
+---
+
+## Advisor Skill (Non-MCP Agents)
+
+For agents without MCP support, install the bundled offline skill explicitly:
+
+```sh
+ouroboros --install-skill
+# Custom path:
+ouroboros --install-skill --skill-dir ~/.gemini/antigravity-cli/skills/ouroboros-advisor
+```
+
+---
+
+## Scope Safety & Privacy
+
+- Only test systems you own or have explicit authorization to test (e.g., PortSwigger Web Security Academy labs or authorized bug bounty programs).
+- All data stays local (`~/.config/ouroboros/ouroboros.db`, `~/.config/ouroboros/ca.pem`).
+- Captured traffic may contain session tokens and credentials; protect your SQLite database accordingly.
 
 ## Development
 
 ```sh
-go test ./...
+make fmt
 go vet ./...
+make test-race
 make build
 ```
-
-Architecture: Go, Bubble Tea v2, Bubbles v2, Lip Gloss v2, SQLite WAL. See `skills/ouroboros-advisor/SKILL.md` for the complete progressive triage workflow.
 
 ## License
 
