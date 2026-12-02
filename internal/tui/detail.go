@@ -22,17 +22,20 @@ import (
 
 // DetailModel shows a single flow's request and response details.
 type DetailModel struct {
-	flow     *model.Flow
-	viewport viewport.Model
-	keymap   detailKeyMap
-	width    int
-	height   int
-	editing  bool
-	methodIn textinput.Model
-	urlIn    textinput.Model
-	headersIn textarea.Model
-	bodyIn   textarea.Model
-	focusIdx int // 0=method,1=url,2=headers,3=body
+	flow       *model.Flow
+	viewport   viewport.Model
+	keymap     detailKeyMap
+	width      int
+	height     int
+	editing    bool
+	prettyJSON bool
+	viewTab    int // 0=both, 1=request, 2=response
+	statusNote string
+	methodIn   textinput.Model
+	urlIn      textinput.Model
+	headersIn  textarea.Model
+	bodyIn     textarea.Model
+	focusIdx   int // 0=method,1=url,2=headers,3=body
 }
 
 type detailKeyMap struct {
@@ -45,6 +48,9 @@ type detailKeyMap struct {
 	next        key.Binding
 	prev        key.Binding
 	repeater    key.Binding
+	pretty      key.Binding
+	copyCurl    key.Binding
+	switchTab   key.Binding
 }
 
 // detailOpenRepeaterMsg asks AppModel to open a repeater for the flow.
@@ -53,8 +59,8 @@ type detailOpenRepeaterMsg struct {
 }
 
 func NewDetailModel(flow *model.Flow, width, height int) DetailModel {
-	vp := viewport.New(viewport.WithWidth(width-2), viewport.WithHeight(height-4))
-	vp.SetContent(renderFlowDetail(flow))
+	vp := viewport.New(viewport.WithWidth(max(20, width-2)), viewport.WithHeight(max(4, height-5)))
+	vp.SoftWrap = true
 
 	methodIn := textinput.New()
 	methodIn.Placeholder = "GET"
@@ -64,22 +70,23 @@ func NewDetailModel(flow *model.Flow, width, height int) DetailModel {
 	headersIn.Placeholder = "Content-Type: application/json"
 	bodyIn := textarea.New()
 	bodyIn.Placeholder = `{"key": "value"}`
-	if flow.Request != nil {
+	if flow != nil && flow.Request != nil {
 		methodIn.SetValue(flow.Request.Method)
 		urlIn.SetValue(flow.Request.URL)
 		headersIn.SetValue(renderHeadersForEdit(flow.Request.Headers))
 		bodyIn.SetValue(string(flow.Request.Body))
 	}
 
-	return DetailModel{
-		flow:      flow,
-		viewport:  vp,
-		methodIn:  methodIn,
-		urlIn:     urlIn,
-		headersIn: headersIn,
-		bodyIn:    bodyIn,
-		width:     width,
-		height:    height,
+	m := DetailModel{
+		flow:       flow,
+		viewport:   vp,
+		prettyJSON: true,
+		methodIn:   methodIn,
+		urlIn:      urlIn,
+		headersIn:  headersIn,
+		bodyIn:     bodyIn,
+		width:      width,
+		height:     height,
 		keymap: detailKeyMap{
 			forward:     key.NewBinding(key.WithKeys("f"), key.WithHelp("f", "forward")),
 			forwardEdit: key.NewBinding(key.WithKeys("f5", "ctrl+j"), key.WithHelp("f5", "forward edited")),
@@ -90,8 +97,17 @@ func NewDetailModel(flow *model.Flow, width, height int) DetailModel {
 			next:        key.NewBinding(key.WithKeys("tab"), key.WithHelp("tab", "next field")),
 			prev:        key.NewBinding(key.WithKeys("shift+tab"), key.WithHelp("shift+tab", "prev")),
 			repeater:    key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "repeater")),
+			pretty:      key.NewBinding(key.WithKeys("p"), key.WithHelp("p", "pretty JSON")),
+			copyCurl:    key.NewBinding(key.WithKeys("y"), key.WithHelp("y", "copy cURL")),
+			switchTab:   key.NewBinding(key.WithKeys("tab"), key.WithHelp("tab", "req/resp tab")),
 		},
 	}
+	m.refreshContent()
+	return m
+}
+
+func (m *DetailModel) refreshContent() {
+	m.viewport.SetContent(renderFlowDetailMode(m.flow, m.viewTab, m.prettyJSON))
 }
 
 func (m *DetailModel) isIntercepted() bool {
@@ -112,8 +128,8 @@ func (m DetailModel) Update(mgs tea.Msg) (DetailModel, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = v.Width
 		m.height = v.Height
-		m.viewport.SetWidth(v.Width - 2)
-		m.viewport.SetHeight(v.Height - 4)
+		m.viewport.SetWidth(max(20, v.Width-2))
+		m.viewport.SetHeight(max(4, v.Height-5))
 		if m.editing {
 			m.headersIn.SetWidth(max(20, v.Width-4))
 			m.bodyIn.SetWidth(max(20, v.Width-4))
@@ -139,7 +155,6 @@ func (m DetailModel) Update(mgs tea.Msg) (DetailModel, tea.Cmd) {
 				return m, nil
 			case key.Matches(v, m.keymap.forwardEdit):
 				// Forward with the current edits without leaving insert mode.
-				// Printable keys (f, d, j, k...) are always typed, never commands.
 				return m, m.forwardCmd()
 			}
 			return m.updateEditInputs(mgs)
@@ -158,6 +173,29 @@ func (m DetailModel) Update(mgs tea.Msg) (DetailModel, tea.Cmd) {
 			}
 		case key.Matches(v, m.keymap.repeater):
 			return m, func() tea.Msg { return detailOpenRepeaterMsg{flow: m.flow} }
+		case key.Matches(v, m.keymap.pretty):
+			m.prettyJSON = !m.prettyJSON
+			if m.prettyJSON {
+				m.statusNote = "Pretty JSON: ON"
+			} else {
+				m.statusNote = "Pretty JSON: OFF (raw)"
+			}
+			m.refreshContent()
+			return m, nil
+		case key.Matches(v, m.keymap.switchTab):
+			m.viewTab = (m.viewTab + 1) % 3
+			m.viewport.GotoTop()
+			m.refreshContent()
+			return m, nil
+		case key.Matches(v, m.keymap.copyCurl):
+			if curl := buildCurlFromFlow(m.flow); curl != "" {
+				if err := copyToClipboard(curl); err != nil {
+					m.statusNote = "Clipboard unavailable"
+				} else {
+					m.statusNote = "✓ Copied cURL to clipboard"
+				}
+			}
+			return m, nil
 		case key.Matches(v, m.keymap.back):
 			return m, func() tea.Msg { return backToListMsg{} }
 		}
@@ -221,12 +259,8 @@ func (m DetailModel) updateEditInputs(mgs tea.Msg) (DetailModel, tea.Cmd) {
 }
 
 func (m DetailModel) View() tea.View {
-	header := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("39")).
-		Width(m.width).Align(lipgloss.Center).
-		Render(" ◉ Ouroboros — Flow Detail")
-
 	if m.editing && m.isIntercepted() {
-		header = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("205")).
+		header := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("205")).
 			Width(m.width).Align(lipgloss.Center).
 			Render(" ◉ Ouroboros — Intercept Edit [INSERT] ")
 		labelStyle := lipgloss.NewStyle().Width(10)
@@ -242,16 +276,52 @@ func (m DetailModel) View() tea.View {
 		urlLine := m.renderFieldLabel(1, labelStyle, activeStyle, "URL:") + m.urlIn.View()
 		headersLine := m.renderFieldLabel(2, labelStyle, activeStyle, "Headers:") + "\n" + m.headersIn.View()
 		bodyLine := m.renderFieldLabel(3, labelStyle, activeStyle, "Body:") + "\n" + m.bodyIn.View()
-		helpLine := lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Render("INSERT  tab/shift+tab: field  f5/ctrl+j: forward edited  esc: normal mode (then f: forward, d: drop)")
+		helpLine := lipgloss.NewStyle().Foreground(lipgloss.Color(colMuted)).Render("INSERT  tab/shift+tab: field  f5/ctrl+j: forward edited  esc: normal mode (then f: forward, d: drop)")
 		s := lipgloss.JoinVertical(lipgloss.Left, header, methodLine, urlLine, headersLine, bodyLine, helpLine)
 		return tea.View{Content: s, AltScreen: true}
 	}
 
-	helpLine := "f: forward  d: drop  q: back"
-	if m.isIntercepted() {
-		helpLine = "f: forward  d: drop  e: edit  r: repeater  q: back  (edited on e)"
+	// Tabbed inspector header strip with method, status, duration, and size metadata.
+	tabs := []string{"All", "Request", "Response"}
+	var tabParts []string
+	for i, t := range tabs {
+		if i == m.viewTab {
+			tabParts = append(tabParts, lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("255")).Background(lipgloss.Color(colAccent)).Render(" "+t+" "))
+		} else {
+			tabParts = append(tabParts, lipgloss.NewStyle().Foreground(lipgloss.Color(colMuted)).Render(" "+t+" "))
+		}
 	}
-	help := lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Render(helpLine)
+	meta := ""
+	if m.flow != nil {
+		var metaParts []string
+		if m.flow.Request != nil {
+			metaParts = append(metaParts, renderMethodBadge(m.flow.Request.Method)+" "+sanitizeForTUI(m.flow.Host))
+		}
+		if m.flow.Response != nil {
+			metaParts = append(metaParts, renderStatusBadge(m.flow.Response.StatusCode))
+			metaParts = append(metaParts, lipgloss.NewStyle().Foreground(lipgloss.Color(colMuted)).Render(
+				fmt.Sprintf("%dms · %s", m.flow.Duration.Milliseconds(), formatByteSize(len(m.flow.Response.Body)))))
+		}
+		if m.isIntercepted() {
+			metaParts = append(metaParts, lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(colRed)).Render("● PAUSED"))
+		}
+		meta = "  " + strings.Join(metaParts, "  ")
+	}
+	prettyTag := "raw"
+	if m.prettyJSON {
+		prettyTag = "pretty"
+	}
+	header := strings.Join(tabParts, "") + meta +
+		lipgloss.NewStyle().Foreground(lipgloss.Color(colMuted)).Render("  ["+prettyTag+"]")
+
+	helpLine := "tab: view  j/k: scroll  p: pretty/raw  y: copy cURL  r: repeater  q/esc: close"
+	if m.isIntercepted() {
+		helpLine = "e: edit  f: forward  d: drop  r: repeater  p: pretty  y: cURL  q/esc: close"
+	}
+	if m.statusNote != "" {
+		helpLine = lipgloss.NewStyle().Foreground(lipgloss.Color(colGreen)).Render(m.statusNote) + "  │  " + helpLine
+	}
+	help := lipgloss.NewStyle().Foreground(lipgloss.Color(colMuted)).Render(helpLine)
 	body := m.viewport.View()
 	s := lipgloss.JoinVertical(lipgloss.Left, header, body, help)
 	return tea.View{Content: s, AltScreen: true}
@@ -328,34 +398,32 @@ func parseHeadersForDetail(s string) map[string][]string {
 }
 
 func renderFlowDetail(flow *model.Flow) string {
-	var b strings.Builder
+	return renderFlowDetailMode(flow, 0, true)
+}
 
-	// Every field below came from the network or from an edit of it: write
-	// nothing to the terminal unsanitised (escape sequences can clear the
-	// screen, move the cursor, retitle the window or write the clipboard).
-	b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("39")).Render("Request") + "\n")
-	if flow.Request != nil {
-		b.WriteString(fmt.Sprintf("Method: %s\n", sanitizeForTUI(flow.Request.Method)))
-		b.WriteString(fmt.Sprintf("URL: %s\n", sanitizeForTUI(flow.Request.URL)))
-		b.WriteString(fmt.Sprintf("Version: %s\n", sanitizeForTUI(flow.Request.HTTPVersion)))
-		writeHeaders(&b, flow.Request.Headers)
-		if len(flow.Request.Body) > 0 {
-			b.WriteString("\n" + renderBody(flow.Request.Body, flow.Request.Headers, "Request Body") + "\n")
-		}
+func renderFlowDetailMode(flow *model.Flow, tab int, prettyJSON bool) string {
+	if flow == nil {
+		return "(no flow selected)"
+	}
+	var b strings.Builder
+	secStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(colAccent))
+
+	if tab == 0 || tab == 1 {
+		b.WriteString(secStyle.Render("── Request ──") + "\n")
+		b.WriteString(renderRequestBlock(flow.Request, prettyJSON))
 	}
 
-	b.WriteString("\n" + lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("39")).Render("Response") + "\n")
-	if flow.Response != nil {
-		b.WriteString(fmt.Sprintf("Status: %d\n", flow.Response.StatusCode))
-		b.WriteString(fmt.Sprintf("Version: %s\n", sanitizeForTUI(flow.Response.HTTPVersion)))
-		writeHeaders(&b, flow.Response.Headers)
-		if len(flow.Response.Body) > 0 {
-			b.WriteString("\n" + renderBody(flow.Response.Body, flow.Response.Headers, "Response Body") + "\n")
-		}
+	if tab == 0 {
+		b.WriteByte('\n')
+	}
+
+	if tab == 0 || tab == 2 {
+		b.WriteString(secStyle.Render("── Response ──") + "\n")
+		b.WriteString(renderResponseBlock(flow.Response, prettyJSON))
 	}
 
 	if flow.Error != "" {
-		b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("196")).Render("Error: ") + sanitizeForTUI(flow.Error) + "\n")
+		b.WriteString("\n" + lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(colRed)).Render("Error: ") + sanitizeForTUI(flow.Error) + "\n")
 	}
 
 	return b.String()
@@ -364,29 +432,11 @@ func renderFlowDetail(flow *model.Flow) string {
 // renderBody safely renders a body that may be binary, compressed, or truncated.
 // It never emits raw control bytes that corrupt the TUI.
 func renderBody(data []byte, headers map[string][]string, label string) string {
-	if len(data) == 0 {
-		return "(" + label + ": empty)"
-	}
-	// Try decompress if Content-Encoding indicates it.
-	if enc := headerGet(headers, "content-encoding"); enc != "" {
-		enc = strings.ToLower(enc)
-		if strings.Contains(enc, "gzip") {
-			if dec, err := tryGzip(data); err == nil {
-				note := fmt.Sprintf("[decompressed gzip %d bytes]", len(dec))
-				if len(dec) > gzipPreviewLimit {
-					dec = dec[:gzipPreviewLimit]
-					note = fmt.Sprintf("[decompressed gzip: first %d bytes, truncated]", gzipPreviewLimit)
-				}
-				header := lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Render(note)
-				return header + "\n" + renderBodyInner(dec, headers, label)
-			}
-		}
-	}
-	return renderBodyInner(data, headers, label)
+	return renderFormattedBody(data, headers, label, false)
 }
 
 func renderBodyInner(data []byte, headers map[string][]string, label string) string {
-	const previewLimit = 4096
+	const previewLimit = 8192
 	truncated := false
 	if len(data) > previewLimit {
 		data = data[:previewLimit]
@@ -411,7 +461,7 @@ func renderBodyInner(data []byte, headers map[string][]string, label string) str
 	}
 	s := sanitizeForTUI(string(data))
 	if truncated {
-		s += lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Render("\n... truncated to 4KB preview")
+		s += lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Render("\n... truncated to 8KB preview")
 	}
 	return s
 }
@@ -446,10 +496,7 @@ func isBinary(data []byte) bool {
 }
 
 // sanitizeForTUI replaces every control character except tab and newline
-// with '·' so text from the network cannot drive the terminal. That covers
-// C0 (including ESC and BEL), DEL, and C1 (U+0080–U+009F, which some
-// terminals treat as 8-bit CSI/OSC introducers). CRLF line endings become
-// plain newlines; a lone CR would move the cursor and overwrite the line.
+// with '·' so text from the network cannot drive the terminal.
 func sanitizeForTUI(s string) string {
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	var b strings.Builder
@@ -467,8 +514,7 @@ func sanitizeForTUI(s string) string {
 	return b.String()
 }
 
-// gzipPreviewLimit bounds decompression for display. The preview shows 4 KB,
-// so inflating more only invites a gzip bomb (a few KB that expand to GBs).
+// gzipPreviewLimit bounds decompression for display.
 const gzipPreviewLimit = 64 << 10
 
 // tryGzip decompresses at most gzipPreviewLimit+1 bytes; a result longer
@@ -494,7 +540,6 @@ func hexDump(data []byte, cols int) string {
 		for _, c := range chunk {
 			b.WriteString(fmt.Sprintf("%02x ", c))
 		}
-		// Pad
 		if len(chunk) < cols {
 			b.WriteString(strings.Repeat("   ", cols-len(chunk)))
 		}
