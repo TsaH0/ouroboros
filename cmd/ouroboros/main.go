@@ -5,7 +5,6 @@ import (
 	"flag"
 	"fmt"
 	"log"
-	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -139,17 +138,21 @@ func main() {
 	// LLM analysis is intentionally decoupled from the TUI. Agents connect
 	// through `ouroboros mcp` (see mcp.go), which reads the same database.
 
-	// Start proxy server.
-	proxyServer := &http.Server{
-		Addr:    *proxyAddr,
-		Handler: pxy,
+	// Bind the proxy port before the TUI takes over the terminal, so a busy
+	// port is reported on a normal screen and the terminal is never left in
+	// raw mode by a fatal log from a background goroutine.
+	runtimeLog, closeLog := openRuntimeLog()
+	defer closeLog()
+	proxyServer, err := startProxy(*proxyAddr, pxy, runtimeLog)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
 	}
-	go func() {
-		log.Printf("proxy listening on %s", *proxyAddr)
-		if err := proxyServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("proxy error: %v", err)
-		}
-	}()
+	fmt.Fprintf(os.Stderr, "proxy listening on %s\n", proxyServer.Addr)
+
+	// From here on the TUI owns the terminal: anything else that logs goes
+	// to the runtime log file instead of being drawn over the screen.
+	log.SetOutput(runtimeLog.Writer())
 
 	// Run TUI (blocks until quit).
 	if _, err := p.Run(); err != nil {
