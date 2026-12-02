@@ -16,10 +16,11 @@ const (
 	CatRiskyParams    = "risky_params"
 	CatServerErrors   = "server_errors"
 	CatAuth           = "auth"
-	CatSensitivePaths = "sensitive_paths"
+	CatSensitivePaths  = "sensitive_paths"
+	CatSecurityHeaders = "security_headers"
 )
 
-var allCategories = []string{CatInjection, CatRiskyParams, CatServerErrors, CatAuth, CatSensitivePaths}
+var allCategories = []string{CatInjection, CatRiskyParams, CatServerErrors, CatAuth, CatSensitivePaths, CatSecurityHeaders}
 
 // payloadSignature matches attack payloads already present in captured
 // traffic — evidence of the hunter's own probes or of reflected input worth a
@@ -85,7 +86,16 @@ var paramRiskIndex = func() map[string]string {
 	return m
 }()
 
-func classifyParam(name string) string { return paramRiskIndex[strings.ToLower(name)] }
+func classifyParam(name string) string {
+	lower := strings.ToLower(name)
+	if r := paramRiskIndex[lower]; r != "" {
+		return r
+	}
+	if idx := strings.LastIndexByte(lower, '.'); idx >= 0 {
+		return paramRiskIndex[lower[idx+1:]]
+	}
+	return ""
+}
 
 var sensitivePathSignatures = []payloadSignature{
 	{"SOURCE_CONTROL", "/.git"},
@@ -134,6 +144,7 @@ type Finding struct {
 type scannedFlow struct {
 	FlowSummary
 	reqHeaders  map[string][]string
+	respHeaders map[string][]string
 	bodySample  []byte
 	respSnippet string
 }
@@ -147,7 +158,7 @@ func (d *DB) scanFlows(ctx context.Context, filter FlowFilter, bodySample int) (
 	if err := filter.apply(&w); err != nil {
 		return nil, false, err
 	}
-	rows, err := db.QueryContext(ctx, `SELECT `+flowSummaryCols+`, COALESCE(req_headers,''),
+	rows, err := db.QueryContext(ctx, `SELECT `+flowSummaryCols+`, COALESCE(req_headers,''), COALESCE(resp_headers,''),
 		substr(req_body, 1, ?), CASE WHEN resp_status >= 500 THEN CAST(substr(resp_body, 1, 300) AS TEXT) ELSE '' END
 		FROM flows WHERE `+w.sql()+` ORDER BY start_time DESC LIMIT ?`,
 		append(append([]any{bodySample}, w.args...), scanCap+1)...)
@@ -158,13 +169,14 @@ func (d *DB) scanFlows(ctx context.Context, filter FlowFilter, bodySample int) (
 	var out []scannedFlow
 	for rows.Next() {
 		var s scannedFlow
-		var hdr string
+		var hdr, respHdr string
 		var snippet []byte
 		if err := rows.Scan(&s.ID, &s.Method, &s.Host, &s.URL, &s.Status, &s.Scope, &s.State,
-			&s.DurationMS, &s.ReqBytes, &s.RespBytes, &s.CapturedAt, &hdr, &s.bodySample, &snippet); err != nil {
+			&s.DurationMS, &s.ReqBytes, &s.RespBytes, &s.CapturedAt, &hdr, &respHdr, &s.bodySample, &snippet); err != nil {
 			return nil, false, err
 		}
 		s.reqHeaders = decodeHeaders(hdr)
+		s.respHeaders = decodeHeaders(respHdr)
 		s.respSnippet = strings.ToValidUTF8(string(snippet), "�")
 		out = append(out, s)
 	}
@@ -212,12 +224,28 @@ func extractParams(rawURL string, headers map[string][]string, body []byte) []Pa
 				}
 			}
 		case ct == "application/json" || strings.HasSuffix(ct, "+json"):
-			var obj map[string]json.RawMessage
-			if json.Unmarshal(body, &obj) == nil {
-				for k := range obj {
-					add(k, "json")
+			var walkJSON func(raw []byte, prefix string, depth int)
+			walkJSON = func(raw []byte, prefix string, depth int) {
+				if depth > 4 {
+					return
+				}
+				var obj map[string]json.RawMessage
+				if json.Unmarshal(raw, &obj) != nil {
+					return
+				}
+				for k, v := range obj {
+					full := k
+					if prefix != "" {
+						full = prefix + "." + k
+					}
+					add(full, "json")
+					trimmed := strings.TrimSpace(string(v))
+					if strings.HasPrefix(trimmed, "{") {
+						walkJSON(v, full, depth+1)
+					}
 				}
 			}
+			walkJSON(body, "", 0)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -297,6 +325,34 @@ func classify(s scannedFlow) map[string]*Finding {
 	for _, sig := range sensitivePathSignatures {
 		if strings.Contains(path, sig.needle) {
 			hit(CatSensitivePaths, sig.label, "path:"+sig.needle)
+		}
+	}
+
+	// Security header / CORS / cookie hygiene checks on responses.
+	if len(s.respHeaders) > 0 {
+		acao := strings.TrimSpace(headerValue(s.respHeaders, "Access-Control-Allow-Origin"))
+		acac := strings.EqualFold(strings.TrimSpace(headerValue(s.respHeaders, "Access-Control-Allow-Credentials")), "true")
+		origin := strings.TrimSpace(headerValue(s.reqHeaders, "Origin"))
+		if acao == "*" && acac {
+			hit(CatSecurityHeaders, "CORS_CREDENTIALS_WILDCARD", "acao:*+acac:true")
+		} else if acac && origin != "" && strings.EqualFold(acao, origin) {
+			hit(CatSecurityHeaders, "CORS_REFLECTED_ORIGIN", "acao:"+acao)
+		}
+		for k, vs := range s.respHeaders {
+			if strings.EqualFold(k, "Set-Cookie") {
+				for _, c := range vs {
+					lc := strings.ToLower(c)
+					if !strings.Contains(lc, "httponly") {
+						hit(CatSecurityHeaders, "COOKIE_NO_HTTPONLY", "set-cookie")
+					}
+					if strings.HasPrefix(lowerURL, "https://") && !strings.Contains(lc, "secure") {
+						hit(CatSecurityHeaders, "COOKIE_NO_SECURE", "set-cookie")
+					}
+				}
+			}
+		}
+		if xpb := strings.TrimSpace(headerValue(s.respHeaders, "X-Powered-By")); xpb != "" {
+			hit(CatSecurityHeaders, "TECH_BANNER", "x-powered-by:"+xpb)
 		}
 	}
 	return res

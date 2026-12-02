@@ -97,7 +97,7 @@ type paramsOut struct {
 }
 
 type triageIn struct {
-	Category string `json:"category" jsonschema:"one of injection, risky_params, server_errors, auth, sensitive_paths"`
+	Category string `json:"category" jsonschema:"one of injection, risky_params, server_errors, auth, sensitive_paths, security_headers"`
 	FlowFilter
 	Limit int `json:"limit,omitempty" jsonschema:"max findings (default 50, max 500)"`
 }
@@ -146,6 +146,15 @@ type analysesIn struct {
 
 type analysesOut struct {
 	Analyses []Analysis `json:"analyses"`
+}
+
+type reconIn struct {
+	Target string `json:"target,omitempty" jsonschema:"substring match on target domain"`
+	Limit  int    `json:"limit,omitempty" jsonschema:"max results (default 50, max 500)"`
+}
+
+type reconOut struct {
+	Runs []ReconRun `json:"runs"`
 }
 
 type scopeOut struct {
@@ -229,7 +238,7 @@ func registerTools(s *mcp.Server, db *DB) {
 			"injection (SQLi/XSS/SSRF/traversal/SSTI/command payloads in the URL or body), " +
 			"risky_params (parameter names tied to IDOR, redirect/SSRF, privilege, file inclusion, or secrets in URLs), " +
 			"server_errors (5xx with a response snippet), auth (401/403 and authenticated requests), " +
-			"sensitive_paths (.git, .env, actuator, swagger, admin, backups). " +
+			"sensitive_paths (.git, .env, actuator, swagger, admin, backups), security_headers (CORS misconfigs, weak Set-Cookie flags, tech banners). " +
 			"A match is a lead, not a vulnerability.",
 		Annotations: readOnly("Triage category"),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in triageIn) (*mcp.CallToolResult, TriageResult, error) {
@@ -288,6 +297,15 @@ func registerTools(s *mcp.Server, db *DB) {
 			return nil, FlowComparison{}, err
 		}
 		return nil, *c, nil
+	})
+
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "list_recon",
+		Description: "Layer 2. Stored recon runs (discovered hosts, interesting endpoints, detected technologies, and known vulnerabilities), newest first.",
+		Annotations: readOnly("List recon runs"),
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in reconIn) (*mcp.CallToolResult, reconOut, error) {
+		runs, err := db.ReconRuns(ctx, in.Target, in.Limit)
+		return nil, reconOut{Runs: runs}, err
 	})
 
 	mcp.AddTool(s, &mcp.Tool{

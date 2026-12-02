@@ -489,3 +489,100 @@ func (d *DB) ScopeRules(ctx context.Context) ([]ScopeRule, []PresetInfo, error) 
 	presets, err := d.presets(ctx, db)
 	return rules, presets, err
 }
+
+// ReconRun is a compact view of a persisted recon run for LLM agents.
+type ReconRun struct {
+	ID                   string   `json:"id"`
+	Target               string   `json:"target"`
+	CreatedAt            string   `json:"created_at"`
+	HostCount            int      `json:"host_count"`
+	EndpointCount        int      `json:"endpoint_count"`
+	SampleHosts          []string `json:"sample_hosts,omitempty"`
+	InterestingEndpoints []string `json:"interesting_endpoints,omitempty"`
+	Technologies         []string `json:"technologies,omitempty"`
+	Vulnerabilities      []string `json:"vulnerabilities,omitempty"`
+}
+
+type reconSummaryBlob struct {
+	Target string `json:"target"`
+	Hosts  []struct {
+		Hostname string `json:"hostname"`
+	} `json:"hosts"`
+	Endpoints []struct {
+		URL      string `json:"url"`
+		Category string `json:"category"`
+		Score    int    `json:"score"`
+	} `json:"endpoints"`
+	Technologies []struct {
+		Name    string `json:"name"`
+		Version string `json:"version"`
+	} `json:"technologies"`
+	Vulnerabilities []struct {
+		CVE      string `json:"cve"`
+		Title    string `json:"title"`
+		Severity string `json:"severity"`
+	} `json:"vulnerabilities"`
+}
+
+// ReconRuns lists stored recon summaries, newest first, optionally filtered by target.
+func (d *DB) ReconRuns(ctx context.Context, target string, limit int) ([]ReconRun, error) {
+	db, err := d.conn()
+	if err != nil {
+		return nil, err
+	}
+	var w where
+	if target != "" {
+		w.add(`target LIKE ? ESCAPE '\'`, likeContains(target))
+	}
+	rows, err := db.QueryContext(ctx, `SELECT id, target, created_at, summary_json
+		FROM recon_runs WHERE `+w.sql()+` ORDER BY created_at DESC LIMIT ?`,
+		append(w.args, clampLimit(limit))...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []ReconRun{}
+	for rows.Next() {
+		var r ReconRun
+		var raw string
+		if err := rows.Scan(&r.ID, &r.Target, &r.CreatedAt, &raw); err != nil {
+			return nil, err
+		}
+		var blob reconSummaryBlob
+		if json.Unmarshal([]byte(raw), &blob) == nil {
+			r.HostCount = len(blob.Hosts)
+			r.EndpointCount = len(blob.Endpoints)
+			for i, h := range blob.Hosts {
+				if i >= 20 {
+					break
+				}
+				r.SampleHosts = append(r.SampleHosts, h.Hostname)
+			}
+			for _, ep := range blob.Endpoints {
+				if ep.Score > 0 || ep.Category != "" {
+					r.InterestingEndpoints = append(r.InterestingEndpoints, ep.URL)
+					if len(r.InterestingEndpoints) >= 25 {
+						break
+					}
+				}
+			}
+			for _, t := range blob.Technologies {
+				label := t.Name
+				if t.Version != "" {
+					label += " " + t.Version
+				}
+				r.Technologies = append(r.Technologies, label)
+			}
+			for _, v := range blob.Vulnerabilities {
+				label := strings.TrimSpace(v.CVE + " " + v.Title)
+				if v.Severity != "" {
+					label = "[" + v.Severity + "] " + label
+				}
+				r.Vulnerabilities = append(r.Vulnerabilities, label)
+			}
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}

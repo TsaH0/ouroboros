@@ -285,6 +285,9 @@ type FlowComparison struct {
 	URLB            string     `json:"url_b"`
 	StatusA         int        `json:"status_a"`
 	StatusB         int        `json:"status_b"`
+	DurationMSA     int64      `json:"duration_ms_a"`
+	DurationMSB     int64      `json:"duration_ms_b"`
+	DurationDeltaMS int64      `json:"duration_delta_ms"`
 	RequestHeaders  HeaderDiff `json:"request_headers"`
 	ResponseHeaders HeaderDiff `json:"response_headers"`
 	RequestBody     BodyDiff   `json:"request_body"`
@@ -307,6 +310,7 @@ func (d *DB) CompareFlows(ctx context.Context, idA, idB string, includeCredentia
 		SameEndpoint: a.Method == b.Method && stripQuery(a.URL) == stripQuery(b.URL),
 		MethodA:      a.Method, MethodB: b.Method, URLA: a.URL, URLB: b.URL,
 		StatusA: a.Status, StatusB: b.Status,
+		DurationMSA: a.DurationMS, DurationMSB: b.DurationMS, DurationDeltaMS: b.DurationMS - a.DurationMS,
 		RequestHeaders:  diffHeaders(a.ReqHeaders, b.ReqHeaders, includeCredentials),
 		ResponseHeaders: diffHeaders(a.RespHeaders, b.RespHeaders, includeCredentials),
 		RequestBody:     diffBodies(a.ReqBody, b.ReqBody),

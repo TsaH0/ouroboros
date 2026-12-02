@@ -163,6 +163,7 @@ func TestToolsAreRegisteredReadOnlyWithFlatSchemas(t *testing.T) {
 		"overview": true, "list_hosts": true, "list_scope": true, "search_flows": true, "list_endpoints": true,
 		"list_parameters": true, "triage_summary": true, "triage": true, "get_flow": true, "get_flow_body": true,
 		"export_curl": true, "compare_flows": true, "list_analyses": true,
+		"list_recon": true,
 	}
 	var schema map[string]any
 	for tool, err := range cs.Tools(context.Background(), nil) {
@@ -676,5 +677,43 @@ func TestClassifyDecodesURL(t *testing.T) {
 	clean := scannedFlow{FlowSummary: FlowSummary{ID: "y", URL: "/products/selection?page_size=10", Status: 200}}
 	if got := classify(clean); len(got) != 0 {
 		t.Errorf("benign flow flagged: %+v", got)
+	}
+}
+
+func TestNestedJSONParamsAndSecurityHeadersTriage(t *testing.T) {
+	body := []byte(`{"user":{"role":"admin","account_id":42}}`)
+	params := extractParams("https://api.example.com/v1/profile", map[string][]string{"Content-Type": {"application/json"}}, body)
+	foundRole, foundAcct := false, false
+	for _, p := range params {
+		if p.Name == "user.role" && p.Risk == "PRIVILEGE_ESCALATION" {
+			foundRole = true
+		}
+		if p.Name == "user.account_id" && p.Risk == "IDOR_CANDIDATE" {
+			foundAcct = true
+		}
+	}
+	if !foundRole || !foundAcct {
+		t.Fatalf("nested JSON params not classified: %+v", params)
+	}
+
+	sf := scannedFlow{
+		FlowSummary: FlowSummary{ID: "hdr-1", Method: "GET", Host: "api.example.com", URL: "https://api.example.com/me", Status: 200},
+		reqHeaders:  map[string][]string{"Origin": {"https://evil.test"}},
+		respHeaders: map[string][]string{
+			"Access-Control-Allow-Origin":      {"https://evil.test"},
+			"Access-Control-Allow-Credentials": {"true"},
+			"Set-Cookie":                       {"sid=abc; Path=/"},
+			"X-Powered-By":                     {"Express"},
+		},
+	}
+	res := classify(sf)
+	f, ok := res[CatSecurityHeaders]
+	if !ok {
+		t.Fatal("expected security_headers finding")
+	}
+	for _, want := range []string{"CORS_REFLECTED_ORIGIN", "COOKIE_NO_HTTPONLY", "COOKIE_NO_SECURE", "TECH_BANNER"} {
+		if !containsStr(f.Labels, want) {
+			t.Errorf("missing label %s in %v", want, f.Labels)
+		}
 	}
 }
