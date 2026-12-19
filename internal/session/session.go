@@ -1,0 +1,268 @@
+// Package session implements session-handling rules: before a request is
+// sent by the proxy or Repeater, a rule can run a "macro" request (for
+// example GET /login to read a fresh CSRF token, or POST /token to refresh a
+// bearer JWT), extract a value from its response and place that value into
+// the outgoing request. Extracted values are cached for a TTL.
+package session
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"path"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/TsaH0/ouroboros/internal/proxy"
+)
+
+// Rule is one session-handling rule.
+type Rule struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Enabled bool   `json:"enabled"`
+	// Hosts is a glob matched against the outgoing request's host name.
+	Hosts string `json:"hosts"`
+	// Macro is the request whose response yields the value.
+	MacroMethod  string            `json:"macro_method"`
+	MacroURL     string            `json:"macro_url"`
+	MacroHeaders map[string]string `json:"macro_headers,omitempty"`
+	MacroBody    string            `json:"macro_body,omitempty"`
+	// Extract is a regex over the macro response (headers then body); the
+	// first capture group is the value.
+	Extract string `json:"extract"`
+	// Target is "header:<Name>" (value replaces or adds that header, with
+	// "{{value}}" in Template expanded) or "param:<name>" (query or form
+	// parameter).
+	Target   string        `json:"target"`
+	Template string        `json:"template,omitempty"` // e.g. "Bearer {{value}}"; default "{{value}}"
+	TTL      time.Duration `json:"ttl"`
+
+	re *regexp.Regexp
+}
+
+func (r *Rule) compile() error {
+	if r.MacroURL == "" {
+		return errors.New("macro URL is required")
+	}
+	if u, err := url.Parse(r.MacroURL); err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return fmt.Errorf("macro URL %q must be an absolute http(s) URL", r.MacroURL)
+	}
+	re, err := regexp.Compile(r.Extract)
+	if err != nil {
+		return fmt.Errorf("extract: %w", err)
+	}
+	if re.NumSubexp() < 1 {
+		return errors.New("extract regex needs a capture group")
+	}
+	r.re = re
+	if !strings.HasPrefix(r.Target, "header:") && !strings.HasPrefix(r.Target, "param:") {
+		return fmt.Errorf("target must be header:<Name> or param:<name>, got %q", r.Target)
+	}
+	if strings.TrimSpace(r.Target[strings.IndexByte(r.Target, ':')+1:]) == "" {
+		return errors.New("target name is empty")
+	}
+	if _, err := path.Match(r.Hosts, "x"); err != nil {
+		return fmt.Errorf("hosts: %w", err)
+	}
+	return nil
+}
+
+func (r *Rule) matchesHost(host string) bool {
+	if h, _, err := splitHostPort(host); err == nil {
+		host = h
+	}
+	if r.Hosts == "" || r.Hosts == "*" {
+		return true
+	}
+	ok, _ := path.Match(strings.ToLower(r.Hosts), strings.ToLower(host))
+	return ok
+}
+
+func splitHostPort(h string) (string, string, error) {
+	if i := strings.LastIndexByte(h, ':'); i > 0 && !strings.Contains(h[i:], "]") {
+		return h[:i], h[i+1:], nil
+	}
+	return h, "", errors.New("no port")
+}
+
+type cached struct {
+	value string
+	at    time.Time
+}
+
+// Handler applies the rules. Safe for concurrent use.
+type Handler struct {
+	mu     sync.Mutex
+	rules  []Rule
+	cache  map[string]cached
+	client *http.Client
+	now    func() time.Time
+}
+
+// New returns a handler that runs macros with client (nil = 15s timeout,
+// no redirects followed).
+func New(client *http.Client) *Handler {
+	if client == nil {
+		client = &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	}
+	return &Handler{cache: map[string]cached{}, client: client, now: time.Now}
+}
+
+// Set validates and installs rules, clearing cached values.
+func (h *Handler) Set(rules []Rule) error {
+	out := make([]Rule, len(rules))
+	for i, r := range rules {
+		if r.Enabled {
+			if err := r.compile(); err != nil {
+				return fmt.Errorf("rule %q: %w", r.Name, err)
+			}
+		}
+		out[i] = r
+	}
+	h.mu.Lock()
+	h.rules = out
+	h.cache = map[string]cached{}
+	h.mu.Unlock()
+	return nil
+}
+
+// Rules returns the installed rules.
+func (h *Handler) Rules() []Rule {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]Rule(nil), h.rules...)
+}
+
+// Invalidate drops cached values (e.g. after a 401).
+func (h *Handler) Invalidate() {
+	h.mu.Lock()
+	h.cache = map[string]cached{}
+	h.mu.Unlock()
+}
+
+func (h *Handler) value(ctx context.Context, r *Rule) (string, error) {
+	key := r.ID + "|" + r.Name
+	h.mu.Lock()
+	if c, ok := h.cache[key]; ok && r.TTL > 0 && h.now().Sub(c.at) < r.TTL {
+		h.mu.Unlock()
+		return c.value, nil
+	}
+	h.mu.Unlock()
+
+	method := r.MacroMethod
+	if method == "" {
+		method = http.MethodGet
+	}
+	var body io.Reader
+	if r.MacroBody != "" {
+		body = strings.NewReader(r.MacroBody)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, r.MacroURL, body)
+	if err != nil {
+		return "", err
+	}
+	for k, v := range r.MacroHeaders {
+		req.Header.Set(k, v)
+	}
+	resp, err := h.client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("macro: %w", err)
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return "", err
+	}
+	var sb strings.Builder
+	_ = resp.Header.Write(&sb)
+	sb.WriteString("\r\n")
+	sb.Write(b)
+	m := r.re.FindStringSubmatch(sb.String())
+	if len(m) < 2 {
+		return "", fmt.Errorf("macro response did not match %q", r.Extract)
+	}
+	h.mu.Lock()
+	h.cache[key] = cached{value: m[1], at: h.now()}
+	h.mu.Unlock()
+	return m[1], nil
+}
+
+// Apply runs every matching rule against an outgoing request.
+func (h *Handler) Apply(ctx context.Context, r *proxy.Request) error {
+	var errs []error
+	for _, rule := range h.Rules() {
+		if !rule.Enabled || !rule.matchesHost(r.URL.Host) {
+			continue
+		}
+		if rule.re == nil {
+			if err := rule.compile(); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+		}
+		v, err := h.value(ctx, &rule)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", rule.Name, err))
+			continue
+		}
+		tmpl := rule.Template
+		if tmpl == "" {
+			tmpl = "{{value}}"
+		}
+		v = strings.ReplaceAll(tmpl, "{{value}}", v)
+		kind, name, _ := strings.Cut(rule.Target, ":")
+		switch kind {
+		case "header":
+			r.Header.Set(name, v)
+		case "param":
+			setParam(r, name, v)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// setParam sets a form-body parameter when the body is form-encoded and
+// already has it, otherwise a query parameter.
+func setParam(r *proxy.Request, name, v string) {
+	if strings.HasPrefix(r.Header.Get("Content-Type"), "application/x-www-form-urlencoded") && !r.Truncated {
+		if vals, err := url.ParseQuery(string(r.Body)); err == nil && vals.Has(name) {
+			vals.Set(name, v)
+			r.Body = []byte(vals.Encode())
+			return
+		}
+	}
+	q := r.URL.Query()
+	q.Set(name, v)
+	r.URL.RawQuery = q.Encode()
+}
+
+// Hook adapts the handler to the proxy pipeline.
+func (h *Handler) Hook() proxy.RequestHook { return hook{h} }
+
+type hook struct{ h *Handler }
+
+func (hook) Name() string { return "session-handling" }
+func (k hook) OnRequest(ctx context.Context, _ *proxy.FlowContext, r *proxy.Request) error {
+	return k.h.Apply(ctx, r)
+}
+
+// Marshal / Unmarshal persist rules (settings key "session.rules").
+func Marshal(rules []Rule) (string, error) {
+	b, err := json.Marshal(rules)
+	return string(b), err
+}
+
+func Unmarshal(s string) ([]Rule, error) {
+	if strings.TrimSpace(s) == "" {
+		return nil, nil
+	}
+	var r []Rule
+	return r, json.Unmarshal([]byte(s), &r)
+}

@@ -184,7 +184,7 @@ func TestDetailPaneInInsertModeSuppressesGlobalKeys(t *testing.T) {
 	before := paneIDs(app.ws)
 
 	app.Update(testKey("e"))
-	app.Update(testKey("4")) // would open Scope
+	app.Update(testKey("9")) // would open Scope
 	app.Update(testKey(":")) // would enter command mode
 
 	if after := paneIDs(app.ws); strings.Join(after, ",") != strings.Join(before, ",") {
@@ -194,7 +194,7 @@ func TestDetailPaneInInsertModeSuppressesGlobalKeys(t *testing.T) {
 		t.Fatal("':' entered command mode while typing in the detail editor")
 	}
 	dv := app.ws.FocusedPane().View.(*detailView)
-	if !strings.HasSuffix(dv.methodIn.Value(), "4:") {
+	if !strings.HasSuffix(dv.methodIn.Value(), "9:") {
 		t.Fatalf("method = %q, want the typed characters", dv.methodIn.Value())
 	}
 }

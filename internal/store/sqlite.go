@@ -49,11 +49,14 @@ func (s *SQLiteStore) Close() error {
 type migration struct {
 	Version int
 	Up      string
+	// Go, when set, runs after Up inside the same transaction (data backfill).
+	Go func(ctx context.Context, tx *sql.Tx) error
 }
 
 var migrations = []migration{
 	{Version: 1, Up: schemaV1},
 	{Version: 2, Up: schemaV2},
+	{Version: 3, Up: schemaV3, Go: migrateV3Bodies},
 }
 
 const schemaV1 = `
@@ -185,6 +188,12 @@ func (s *SQLiteStore) migrate() error {
 			tx.Rollback()
 			return fmt.Errorf("apply migration %d: %w", m.Version, err)
 		}
+		if m.Go != nil {
+			if err := m.Go(context.Background(), tx); err != nil {
+				tx.Rollback()
+				return fmt.Errorf("backfill migration %d: %w", m.Version, err)
+			}
+		}
 		if _, err := tx.Exec(`INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`, m.Version, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 			tx.Rollback()
 			return fmt.Errorf("record migration %d: %w", m.Version, err)
@@ -194,106 +203,6 @@ func (s *SQLiteStore) migrate() error {
 		}
 	}
 	return nil
-}
-
-// --- Flows ---
-
-func (s *SQLiteStore) SaveFlow(ctx context.Context, f *model.Flow) error {
-	reqJSON, reqBody := marshalMessage(f.Request)
-	respJSON, respBody := marshalMessage(f.Response)
-	tagsJSON, _ := json.Marshal(f.Tags)
-	if len(tagsJSON) == 0 {
-		tagsJSON = []byte("[]")
-	}
-
-	_, err := s.db.ExecContext(ctx, `INSERT OR REPLACE INTO flows (
-		id, start_time, duration_ns, client_addr, server_addr,
-		scheme, host, port, state, error, scope_status,
-		tags, notes,
-		req_method, req_url, req_version, req_headers, req_body,
-		resp_status, resp_version, resp_headers, resp_body
-	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		f.ID,
-		f.StartTime.UTC().Format(time.RFC3339Nano),
-		f.Duration.Nanoseconds(),
-		f.ClientAddr,
-		f.ServerAddr,
-		f.Scheme,
-		f.Host,
-		f.Port,
-		string(f.State),
-		f.Error,
-		string(f.ScopeStatus),
-		string(tagsJSON),
-		f.Notes,
-		reqMethod(f.Request), reqURL(f.Request), reqVersion(f.Request), reqJSON, reqBody,
-		respStatus(f.Response), respVersion(f.Response), respJSON, respBody,
-	)
-	return err
-}
-
-func (s *SQLiteStore) GetFlow(ctx context.Context, id string) (*model.Flow, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT
-		id, start_time, duration_ns, client_addr, server_addr,
-		scheme, host, port, state, error, scope_status,
-		tags, notes,
-		req_method, req_url, req_version, req_headers, req_body,
-		resp_status, resp_version, resp_headers, resp_body
-	FROM flows WHERE id = ?`, id)
-
-	f, err := scanFlow(row)
-	if err == sql.ErrNoRows {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	return f, nil
-}
-
-func (s *SQLiteStore) DeleteFlow(ctx context.Context, id string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM flows WHERE id = ?`, id)
-	return err
-}
-
-func (s *SQLiteStore) ClearFlows(ctx context.Context) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM flows`); err != nil {
-		_ = tx.Rollback()
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM analyses`); err != nil {
-		_ = tx.Rollback()
-		return err
-	}
-	return tx.Commit()
-}
-
-func (s *SQLiteStore) ListFlows(ctx context.Context) ([]*model.Flow, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT
-		id, start_time, duration_ns, client_addr, server_addr,
-		scheme, host, port, state, error, scope_status,
-		tags, notes,
-		req_method, req_url, req_version, req_headers, req_body,
-		resp_status, resp_version, resp_headers, resp_body
-	FROM flows ORDER BY start_time`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var flows []*model.Flow
-	for rows.Next() {
-		f, err := scanFlow(rows)
-		if err != nil {
-			return nil, err
-		}
-		flows = append(flows, f)
-	}
-	return flows, rows.Err()
 }
 
 // --- Scope rules ---
@@ -506,112 +415,6 @@ func (s *SQLiteStore) GetSetting(ctx context.Context, key string) (string, error
 		return "", nil
 	}
 	return value, err
-}
-
-// --- Helpers ---
-
-type scannable interface {
-	Scan(dest ...any) error
-}
-
-func scanFlow(row scannable) (*model.Flow, error) {
-	var (
-		f           model.Flow
-		startStr    string
-		durNS       int64
-		stateStr    string
-		scopeStr    string
-		tagsJSON    string
-		reqMethod   sql.NullString
-		reqURL      sql.NullString
-		reqVersion  sql.NullString
-		reqHeaders  sql.NullString
-		reqBody     []byte
-		respStatus  sql.NullInt64
-		respVersion sql.NullString
-		respHeaders sql.NullString
-		respBody    []byte
-	)
-	if err := row.Scan(
-		&f.ID, &startStr, &durNS, &f.ClientAddr, &f.ServerAddr,
-		&f.Scheme, &f.Host, &f.Port, &stateStr, &f.Error, &scopeStr,
-		&tagsJSON, &f.Notes,
-		&reqMethod, &reqURL, &reqVersion, &reqHeaders, &reqBody,
-		&respStatus, &respVersion, &respHeaders, &respBody,
-	); err != nil {
-		return nil, err
-	}
-	f.StartTime, _ = time.Parse(time.RFC3339Nano, startStr)
-	f.Duration = time.Duration(durNS)
-	f.State = model.FlowState(stateStr)
-	f.ScopeStatus = model.ScopeStatus(scopeStr)
-	json.Unmarshal([]byte(tagsJSON), &f.Tags)
-
-	if reqMethod.Valid {
-		f.Request = &model.Message{
-			Method:      reqMethod.String,
-			URL:         reqURL.String,
-			HTTPVersion: reqVersion.String,
-		}
-		if reqHeaders.Valid {
-			json.Unmarshal([]byte(reqHeaders.String), &f.Request.Headers)
-		}
-		f.Request.Body = reqBody
-	}
-	if respStatus.Valid {
-		f.Response = &model.Message{
-			StatusCode:  int(respStatus.Int64),
-			HTTPVersion: respVersion.String,
-		}
-		if respHeaders.Valid {
-			json.Unmarshal([]byte(respHeaders.String), &f.Response.Headers)
-		}
-		f.Response.Body = respBody
-	}
-	return &f, nil
-}
-
-func marshalMessage(m *model.Message) (headersJSON string, body []byte) {
-	if m == nil {
-		return "", nil
-	}
-	h, _ := json.Marshal(m.Headers)
-	return string(h), m.Body
-}
-
-func reqMethod(m *model.Message) string {
-	if m == nil {
-		return ""
-	}
-	return m.Method
-}
-
-func reqURL(m *model.Message) string {
-	if m == nil {
-		return ""
-	}
-	return m.URL
-}
-
-func reqVersion(m *model.Message) string {
-	if m == nil {
-		return ""
-	}
-	return m.HTTPVersion
-}
-
-func respStatus(m *model.Message) int {
-	if m == nil {
-		return 0
-	}
-	return m.StatusCode
-}
-
-func respVersion(m *model.Message) string {
-	if m == nil {
-		return ""
-	}
-	return m.HTTPVersion
 }
 
 func boolToInt(b bool) int {

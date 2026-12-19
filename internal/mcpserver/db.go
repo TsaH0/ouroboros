@@ -86,9 +86,23 @@ func (d *DB) conn() (*sql.DB, error) {
 		db.Close()
 		return nil, fmt.Errorf("open database: %w", err)
 	}
+	// Bodies moved to flow_bodies in schema v3; an older database must be
+	// migrated by the read-write app first (this handle is query-only).
+	var version int
+	if err := db.QueryRow(`SELECT COALESCE(MAX(version),0) FROM schema_migrations`).Scan(&version); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("read schema version: %w", err)
+	}
+	if version < minSchemaVersion {
+		db.Close()
+		return nil, fmt.Errorf("database schema is v%d but this server needs v%d: start ouroboros once to migrate it", version, minSchemaVersion)
+	}
 	d.db = db
 	return db, nil
 }
+
+// minSchemaVersion is the first schema with flow_bodies, flows_fts and findings.
+const minSchemaVersion = 3
 
 // resolveFlowID maps an exact flow ID or a unique ID prefix to a full ID.
 func (d *DB) resolveFlowID(ctx context.Context, idOrPrefix string) (string, error) {

@@ -15,10 +15,15 @@ import (
 // synchronously so the caller can report a busy port before starting the TUI.
 // Server-side errors (bad handshakes, accept failures) go to errLog, never to
 // the terminal.
-func startProxy(addr string, h http.Handler, errLog *log.Logger) (*http.Server, error) {
+func startProxy(addr string, h http.Handler, errLog *log.Logger, wrap ...listenerWrapper) (*http.Server, error) {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("proxy cannot listen on %s: %w", addr, err)
+	}
+	for _, w := range wrap {
+		if w != nil {
+			ln = w(ln)
+		}
 	}
 	srv := &http.Server{Addr: ln.Addr().String(), Handler: h, ErrorLog: errLog}
 	go func() {
@@ -28,6 +33,9 @@ func startProxy(addr string, h http.Handler, errLog *log.Logger) (*http.Server, 
 	}()
 	return srv, nil
 }
+
+// listenerWrapper decorates the proxy listener (invisible proxying).
+type listenerWrapper func(net.Listener) net.Listener
 
 // openRuntimeLog opens ~/.config/ouroboros/ouroboros.log (or the directory
 // of $OUROBOROS_DB) for messages produced while the TUI owns the terminal.

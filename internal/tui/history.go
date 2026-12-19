@@ -13,6 +13,7 @@ import (
 
 	"github.com/TsaH0/ouroboros/internal/model"
 	"github.com/TsaH0/ouroboros/internal/msg"
+	"github.com/TsaH0/ouroboros/internal/query"
 	"github.com/TsaH0/ouroboros/internal/scope"
 	"github.com/TsaH0/ouroboros/internal/store"
 	"github.com/TsaH0/ouroboros/internal/workspace"
@@ -348,6 +349,15 @@ func (m *HistoryModel) reload() {
 	if err != nil {
 		return
 	}
+	// Proxy history shows proxied traffic only; Repeater and extension
+	// sends are in the Logger (8).
+	proxied := flows[:0]
+	for _, f := range flows {
+		if f.EffectiveSource() == model.SourceProxy {
+			proxied = append(proxied, f)
+		}
+	}
+	flows = proxied
 	if len(flows) > maxHistoryFlows {
 		flows = flows[len(flows)-maxHistoryFlows:]
 	}
@@ -370,7 +380,7 @@ func (m *HistoryModel) ClearScreen() {
 
 // addFlow appends a single incoming flow (hot-path, called on every proxy event).
 func (m *HistoryModel) addFlow(flow *model.Flow) {
-	if flow == nil {
+	if flow == nil || flow.EffectiveSource() != model.SourceProxy {
 		return
 	}
 	m.allFlows = append(m.allFlows, flow)
@@ -395,6 +405,13 @@ func (m *HistoryModel) matchesFilter(f *model.Flow) bool {
 	if m.searchQuery == "" {
 		return true
 	}
+	// Query language (host:x status:4xx body~"y" -ext:js); a query that does
+	// not parse yet (mid-typing) falls back to the plain substring search.
+	if looksLikeQuery(m.searchQuery) {
+		if q, err := query.Parse(m.searchQuery); err == nil {
+			return q.Match(f)
+		}
+	}
 	q := strings.ToLower(m.searchQuery)
 	if strings.Contains(strings.ToLower(f.Host), q) {
 		return true
@@ -411,6 +428,12 @@ func (m *HistoryModel) matchesFilter(f *model.Flow) bool {
 		}
 	}
 	return false
+}
+
+// looksLikeQuery reports whether s uses query-language syntax rather than
+// being a plain search word.
+func looksLikeQuery(s string) bool {
+	return strings.ContainsAny(s, ":~") || strings.HasPrefix(strings.TrimSpace(s), "-")
 }
 
 // applyFilter rebuilds display rows from allFlows.

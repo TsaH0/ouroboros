@@ -1,10 +1,13 @@
 package repeater
 
 import (
+	"sync/atomic"
+
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"github.com/TsaH0/ouroboros/internal/session"
 	"io"
 	"net/http"
 	"net/url"
@@ -42,6 +45,9 @@ type HTTPService struct {
 	noRedirect   *http.Client
 	scope        scope.Service
 	maxRespBytes int64
+	h2           *http.Client
+	recorder     atomic.Pointer[Recorder]
+	sessions     atomic.Pointer[session.Handler]
 }
 
 // NewHTTPService creates a new HTTPService with an optional scope checker.
@@ -68,6 +74,10 @@ func NewHTTPService(sc scope.Service) *HTTPService {
 		},
 		scope:        sc,
 		maxRespBytes: DefaultMaxResponseBytes,
+		h2: &http.Client{
+			Transport: &http.Transport{ForceAttemptHTTP2: true, TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 30 * time.Second},
+			Timeout:   30 * time.Second,
+		},
 	}
 }
 

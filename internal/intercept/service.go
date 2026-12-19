@@ -6,26 +6,22 @@ import (
 	"github.com/TsaH0/ouroboros/internal/model"
 )
 
-// Rule defines a single intercept matching rule.
+// Rule selects requests to pause. Empty fields match anything; the first
+// matching rule decides (Allow true = intercept).
 type Rule struct {
-	// Allow when true means intercept matching flows; when false means skip.
-	Allow bool
-	// Host is an optional regex matching the hostname.
-	Host *regexp.Regexp
-	// Path is an optional regex matching the URL path.
-	Path *regexp.Regexp
-	// Method is an optional exact match on the HTTP method (e.g. "POST").
-	Method string
+	Allow       bool
+	Host        *regexp.Regexp
+	Path        *regexp.Regexp
+	Method      string
+	ContentType *regexp.Regexp // request Content-Type
 }
 
-// Service evaluates whether a flow should be intercepted.
+// Service decides whether a request is intercepted.
 type Service interface {
 	Evaluate(flow *model.Flow) bool
 }
 
-// Matcher implements Service by iterating through an ordered list of rules.
-// The first matching rule determines the result. If no rule matches, the
-// default is not to intercept (false).
+// Matcher is a first-match-wins request rule list.
 type Matcher struct {
 	rules []Rule
 }
@@ -35,6 +31,9 @@ func NewMatcher(rules []Rule) *Matcher {
 }
 
 func (m *Matcher) Evaluate(flow *model.Flow) bool {
+	if flow == nil || flow.Request == nil {
+		return false
+	}
 	for _, r := range m.rules {
 		if r.Method != "" && r.Method != flow.Request.Method {
 			continue
@@ -43,6 +42,64 @@ func (m *Matcher) Evaluate(flow *model.Flow) bool {
 			continue
 		}
 		if r.Path != nil && !r.Path.MatchString(flow.Request.URL) {
+			continue
+		}
+		if r.ContentType != nil && !r.ContentType.MatchString(model.HeaderGet(flow.Request.Headers, "Content-Type")) {
+			continue
+		}
+		return r.Allow
+	}
+	return false
+}
+
+// ResponseRule selects responses to pause. Status bounds are inclusive and
+// ignored when zero.
+type ResponseRule struct {
+	Allow       bool
+	Host        *regexp.Regexp
+	Path        *regexp.Regexp
+	Method      string
+	StatusMin   int
+	StatusMax   int
+	ContentType *regexp.Regexp // response Content-Type
+}
+
+// ResponseService decides whether a response is intercepted.
+type ResponseService interface {
+	EvaluateResponse(flow *model.Flow) bool
+}
+
+// ResponseMatcher is a first-match-wins response rule list.
+type ResponseMatcher struct {
+	rules []ResponseRule
+}
+
+func NewResponseMatcher(rules []ResponseRule) *ResponseMatcher {
+	return &ResponseMatcher{rules: rules}
+}
+
+func (m *ResponseMatcher) EvaluateResponse(flow *model.Flow) bool {
+	if flow == nil || flow.Request == nil || flow.Response == nil {
+		return false
+	}
+	for _, r := range m.rules {
+		if r.Method != "" && r.Method != flow.Request.Method {
+			continue
+		}
+		if r.Host != nil && !r.Host.MatchString(flow.Host) {
+			continue
+		}
+		if r.Path != nil && !r.Path.MatchString(flow.Request.URL) {
+			continue
+		}
+		code := flow.Response.StatusCode
+		if r.StatusMin != 0 && code < r.StatusMin {
+			continue
+		}
+		if r.StatusMax != 0 && code > r.StatusMax {
+			continue
+		}
+		if r.ContentType != nil && !r.ContentType.MatchString(model.HeaderGet(flow.Response.Headers, "Content-Type")) {
 			continue
 		}
 		return r.Allow

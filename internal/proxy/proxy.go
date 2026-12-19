@@ -9,13 +9,15 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"charm.land/bubbletea/v2"
 	"github.com/oklog/ulid/v2"
 
+	"github.com/TsaH0/ouroboros/internal/bus"
 	"github.com/TsaH0/ouroboros/internal/intercept"
 	"github.com/TsaH0/ouroboros/internal/model"
 	"github.com/TsaH0/ouroboros/internal/msg"
@@ -45,46 +47,91 @@ type InterceptResult struct {
 	Edited *msg.EditedRequest
 }
 
-// Proxy is an HTTP intercepting forward proxy.
+// responseDecision unblocks a held response.
+type responseDecision struct {
+	Action string
+	Edited *msg.EditedResponse
+}
+
+// Options are the runtime-adjustable proxy settings (Proxy → Options tab).
+type Options struct {
+	// EnableHTTP2 offers h2 to MITM'd clients via ALPN.
+	EnableHTTP2 bool
+	// PassThrough lists host globs (e.g. "*.apple.com") that are tunnelled
+	// without TLS interception, like Burp's SSL pass-through list.
+	PassThrough []string
+	// UpstreamProxy chains every upstream connection through an http://,
+	// https:// or socks5:// proxy. "" connects directly.
+	UpstreamProxy string
+}
+
+// Proxy is an HTTP(S)/HTTP2/WebSocket intercepting forward proxy. It knows
+// nothing about any UI: it publishes typed events from internal/msg on the
+// event bus and receives intercept decisions through method calls.
 type Proxy struct {
-	store        store.Store
-	program      atomic.Pointer[tea.Program]
-	scope        scope.Service
-	interceptSvc atomic.Pointer[interceptHolder] // swapped by the UI, read by every request
-	transport    http.RoundTripper
-	interceptCh  sync.Map // map[string]chan InterceptResult
-	ca           *CACert
-	maxBodyBytes int64
-	stopCh       chan struct{}
-	closeOnce    sync.Once
+	store         store.Store
+	bus           atomic.Pointer[bus.Bus]
+	scope         scope.Service
+	interceptSvc  atomic.Pointer[interceptHolder]
+	respIntercept atomic.Pointer[respInterceptHolder]
+	hooks         atomic.Pointer[Hooks]
+	opts          atomic.Pointer[resolvedOptions]
+	transport     http.RoundTripper // HTTP/1.1 upstream (also WebSocket upgrades)
+	transportH2   http.RoundTripper // used when the client spoke h2; nil = transport
+	interceptCh   sync.Map          // flow ID -> chan InterceptResult
+	respCh        sync.Map          // flow ID -> chan responseDecision
+	ca            *CACert
+	maxBodyBytes  int64
+	maxWSCapture  int
+	invisiblePort string // upstream port for invisible TLS clients
+	stopCh        chan struct{}
+	closeOnce     sync.Once
+}
+
+type resolvedOptions struct {
+	Options
+	upstream *url.URL
 }
 
 // interceptHolder lets an interface value be swapped atomically.
 type interceptHolder struct{ svc intercept.Service }
+type respInterceptHolder struct{ svc intercept.ResponseService }
 
-func New(s store.Store, p *tea.Program, sc scope.Service, is intercept.Service) *Proxy {
+// New builds a proxy. b may be nil (events are then discarded) and can be
+// set later with SetBus.
+func New(s store.Store, b *bus.Bus, sc scope.Service, is intercept.Service) *Proxy {
 	pxy := &Proxy{
-		store: s,
-		scope: sc,
-		transport: &http.Transport{
-			MaxIdleConns:        100,
-			MaxIdleConnsPerHost: 10,
-			IdleConnTimeout:     90 * time.Second,
-			TLSHandshakeTimeout: 10 * time.Second,
-			// Generous: slow endpoints and time-based payloads (sleep(30))
-			// must not be cut off by the proxy.
-			ResponseHeaderTimeout: 2 * time.Minute,
-			DisableCompression:    true,
-			ForceAttemptHTTP2:     false,
-		},
-		maxBodyBytes: DefaultMaxBodyBytes,
-		stopCh:       make(chan struct{}),
+		store:         s,
+		scope:         sc,
+		maxBodyBytes:  DefaultMaxBodyBytes,
+		maxWSCapture:  1 << 20,
+		invisiblePort: "443",
+		stopCh:        make(chan struct{}),
 	}
-	if p != nil {
-		pxy.program.Store(p)
+	pxy.transport = pxy.newTransport(false)
+	pxy.transportH2 = pxy.newTransport(true)
+	if b != nil {
+		pxy.bus.Store(b)
 	}
+	pxy.opts.Store(&resolvedOptions{Options: Options{EnableHTTP2: true}})
 	pxy.SetInterceptService(is)
+	pxy.SetHooks(nil)
 	return pxy
+}
+
+func (p *Proxy) newTransport(h2 bool) *http.Transport {
+	return &http.Transport{
+		Proxy:               p.proxyFunc,
+		MaxIdleConns:        100,
+		MaxIdleConnsPerHost: 10,
+		IdleConnTimeout:     90 * time.Second,
+		TLSHandshakeTimeout: 10 * time.Second,
+		// Generous: slow endpoints and time-based payloads (sleep(30))
+		// must not be cut off by the proxy.
+		ResponseHeaderTimeout: 2 * time.Minute,
+		DisableCompression:    true,
+		ForceAttemptHTTP2:     h2,
+	}
 }
 
 // Close releases idle upstream connections and unblocks any paused intercepted
@@ -92,8 +139,10 @@ func New(s store.Store, p *tea.Program, sc scope.Service, is intercept.Service) 
 func (p *Proxy) Close() {
 	p.closeOnce.Do(func() {
 		close(p.stopCh)
-		if tr, ok := p.transport.(*http.Transport); ok {
-			tr.CloseIdleConnections()
+		for _, rt := range []http.RoundTripper{p.transport, p.transportH2} {
+			if tr, ok := rt.(*http.Transport); ok {
+				tr.CloseIdleConnections()
+			}
 		}
 	})
 }
@@ -102,10 +151,87 @@ func (p *Proxy) SetCA(ca *CACert) {
 	p.ca = ca
 }
 
-// SetInterceptService replaces the intercept rules. It is called from the UI
-// goroutine while request goroutines are reading them, so the swap is atomic.
+// SetBus replaces the event bus the proxy publishes to.
+func (p *Proxy) SetBus(b *bus.Bus) { p.bus.Store(b) }
+
+// SetInterceptService replaces the request intercept rules. It is called from
+// the UI goroutine while request goroutines read them, so the swap is atomic.
 func (p *Proxy) SetInterceptService(svc intercept.Service) {
 	p.interceptSvc.Store(&interceptHolder{svc: svc})
+}
+
+// SetResponseInterceptService replaces the response intercept rules.
+func (p *Proxy) SetResponseInterceptService(svc intercept.ResponseService) {
+	p.respIntercept.Store(&respInterceptHolder{svc: svc})
+}
+
+// SetHooks installs the request/response hook pipeline.
+func (p *Proxy) SetHooks(h *Hooks) {
+	if h == nil {
+		h = &Hooks{}
+	}
+	p.hooks.Store(h)
+}
+
+// SetOptions validates and applies runtime options.
+func (p *Proxy) SetOptions(o Options) error {
+	r := &resolvedOptions{Options: o}
+	if strings.TrimSpace(o.UpstreamProxy) != "" {
+		u, err := url.Parse(strings.TrimSpace(o.UpstreamProxy))
+		if err != nil {
+			return fmt.Errorf("upstream proxy: %w", err)
+		}
+		switch u.Scheme {
+		case "http", "https", "socks5", "socks5h":
+		default:
+			return fmt.Errorf("upstream proxy scheme must be http, https or socks5, got %q", u.Scheme)
+		}
+		if u.Host == "" {
+			return fmt.Errorf("upstream proxy %q has no host", o.UpstreamProxy)
+		}
+		r.upstream = u
+	}
+	for _, pat := range o.PassThrough {
+		if _, err := path.Match(strings.ToLower(pat), "x"); err != nil {
+			return fmt.Errorf("pass-through pattern %q: %w", pat, err)
+		}
+	}
+	p.opts.Store(r)
+	for _, rt := range []http.RoundTripper{p.transport, p.transportH2} {
+		if tr, ok := rt.(*http.Transport); ok {
+			tr.CloseIdleConnections()
+		}
+	}
+	return nil
+}
+
+// Options returns the current runtime options.
+func (p *Proxy) Options() Options { return p.opts.Load().Options }
+
+func (p *Proxy) proxyFunc(*http.Request) (*url.URL, error) {
+	if o := p.opts.Load(); o != nil && o.upstream != nil {
+		return o.upstream, nil
+	}
+	return nil, nil
+}
+
+// passThrough reports whether host (with or without port) is on the
+// SSL pass-through list.
+func (p *Proxy) passThrough(host string) bool {
+	h := strings.ToLower(host)
+	if hh, _, err := net.SplitHostPort(h); err == nil {
+		h = hh
+	}
+	for _, pat := range p.opts.Load().PassThrough {
+		pat = strings.ToLower(strings.TrimSpace(pat))
+		if pat == h {
+			return true
+		}
+		if ok, _ := path.Match(pat, h); ok {
+			return true
+		}
+	}
+	return false
 }
 
 // shouldIntercept reports whether the current intercept rules pause flow.
@@ -114,14 +240,20 @@ func (p *Proxy) shouldIntercept(flow *model.Flow) bool {
 	return h != nil && h.svc != nil && h.svc.Evaluate(flow)
 }
 
+func (p *Proxy) shouldInterceptResponse(flow *model.Flow) bool {
+	h := p.respIntercept.Load()
+	return h != nil && h.svc != nil && h.svc.EvaluateResponse(flow)
+}
+
 func (p *Proxy) IsInterceptPending(id string) bool {
 	_, ok := p.interceptCh.Load(id)
 	return ok
 }
 
-// SetProgram sets the tea.Program for sending events to the TUI.
-func (p *Proxy) SetProgram(program *tea.Program) {
-	p.program.Store(program)
+// IsResponseInterceptPending reports whether a response is held for id.
+func (p *Proxy) IsResponseInterceptPending(id string) bool {
+	_, ok := p.respCh.Load(id)
+	return ok
 }
 
 func (p *Proxy) bodyLimit() int64 {
@@ -164,12 +296,12 @@ func forwardBody(head []byte, truncated bool, rest io.Reader) io.Reader {
 	return bytes.NewReader(head)
 }
 
-// waitForIntercept pauses a request until the UI forwards/drops it, the client
-// disconnects, the proxy closes, or the 5-minute safety timer expires.
-func (p *Proxy) waitForIntercept(ctx context.Context, flowID string) (InterceptResult, string) {
-	ch := make(chan InterceptResult, 1)
-	p.interceptCh.Store(flowID, ch)
-	defer p.interceptCh.Delete(flowID)
+// waitFor pauses until a decision arrives on the channel registered for id,
+// the context ends, the proxy closes, or the 5-minute safety timer expires.
+func waitFor[T any](p *Proxy, ctx context.Context, m *sync.Map, id string, drop T) (T, string) {
+	ch := make(chan T, 1)
+	m.Store(id, ch)
+	defer m.Delete(id)
 
 	timer := time.NewTimer(5 * time.Minute)
 	defer timer.Stop()
@@ -178,12 +310,50 @@ func (p *Proxy) waitForIntercept(ctx context.Context, flowID string) (InterceptR
 	case result := <-ch:
 		return result, ""
 	case <-ctx.Done():
-		return InterceptResult{Action: "drop"}, "client disconnected"
+		return drop, "client disconnected"
 	case <-p.stopCh:
-		return InterceptResult{Action: "drop"}, "proxy shutting down"
+		return drop, "proxy shutting down"
 	case <-timer.C:
-		return InterceptResult{Action: "drop"}, "intercept timeout"
+		return drop, "intercept timeout"
 	}
+}
+
+// waitForIntercept pauses a request until the UI forwards/drops it.
+func (p *Proxy) waitForIntercept(ctx context.Context, flowID string) (InterceptResult, string) {
+	return waitFor(p, ctx, &p.interceptCh, flowID, InterceptResult{Action: "drop"})
+}
+
+// decideOn delivers a decision without blocking: the channel holds one, the
+// first wins and later ones for the same flow are discarded. It runs on the
+// UI goroutine, so it must never block.
+func decideOn[T any](m *sync.Map, id string, v T) {
+	ch, ok := m.Load(id)
+	if !ok {
+		return
+	}
+	select {
+	case ch.(chan T) <- v:
+	default:
+	}
+}
+
+// HandleInterceptCommand processes a forward command from the UI.
+func (p *Proxy) HandleInterceptCommand(cmd msg.ForwardInterceptedFlow) {
+	decideOn(&p.interceptCh, cmd.FlowID, InterceptResult{Action: "forward", Edited: cmd.Edited})
+}
+
+func (p *Proxy) HandleInterceptCommandDrop(cmd msg.DropInterceptedFlow) {
+	decideOn(&p.interceptCh, cmd.FlowID, InterceptResult{Action: "drop"})
+}
+
+// HandleResponseCommand releases a held response, optionally edited.
+func (p *Proxy) HandleResponseCommand(cmd msg.ForwardInterceptedResponse) {
+	decideOn(&p.respCh, cmd.FlowID, responseDecision{Action: "forward", Edited: cmd.Edited})
+}
+
+// HandleResponseCommandDrop drops a held response.
+func (p *Proxy) HandleResponseCommandDrop(cmd msg.DropInterceptedResponse) {
+	decideOn(&p.respCh, cmd.FlowID, responseDecision{Action: "drop"})
 }
 
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -191,186 +361,82 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.handleConnect(w, r)
 		return
 	}
-	p.handleHTTP(w, r)
-}
-
-func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
-	start := time.Now()
-	flowID := newULID()
-
-	// The server closes r.Body after the handler returns. It stays open until
-	// then because a body over the capture limit is streamed on from it.
-	limit := p.bodyLimit()
-	reqHead, reqTruncated, err := readBodyPrefix(r.Body, limit)
-	if err != nil {
-		http.Error(w, "failed to read request body", http.StatusInternalServerError)
-		return
+	host := r.URL.Host
+	if host == "" {
+		host = r.Host // invisible proxying: origin-form request with a Host header
 	}
-
-	reqMsg := &model.Message{
-		Method:      r.Method,
-		URL:         r.URL.String(),
-		HTTPVersion: formatHTTPVersion(r.ProtoMajor, r.ProtoMinor),
-		Headers:     cloneHeaders(r.Header),
-		Body:        captured(reqHead, reqTruncated, limit),
+	scheme := "http"
+	if r.URL.Scheme == "https" {
+		scheme = "https"
 	}
-
-	flow := &model.Flow{
-		ID:         flowID,
-		StartTime:  start,
-		ClientAddr: r.RemoteAddr,
-		Scheme:     "http",
-		Host:       r.Host,
-		Request:    reqMsg,
-		State:      model.FlowPending,
+	in := &inbound{
+		ctx: r.Context(), req: r, scheme: scheme, host: host,
+		proto: model.ProtoHTTP1, clientAddr: r.RemoteAddr,
 	}
-	if p.scope != nil {
-		u := &url.URL{Scheme: "http", Host: r.Host, Path: r.URL.Path}
-		flow.ScopeStatus = p.scope.Status(u)
+	if r.ProtoMajor == 2 {
+		in.proto = model.ProtoHTTP2
 	}
-	p.sendEvent(msg.FlowStarted{Flow: flow})
-
-	// Check intercept.
-	if p.shouldIntercept(flow) {
-		flow.State = model.FlowIntercepted
-		_ = p.store.SaveFlow(context.Background(), flow)
-		p.sendEvent(msg.InterceptionRequired{FlowID: flow.ID})
-
-		result, reason := p.waitForIntercept(r.Context(), flow.ID)
-		if result.Action == "drop" {
-			flow.State = model.FlowDropped
-			if reason != "" {
-				flow.Error = reason
-			}
-			p.finalizeFlow(flow, nil)
-			if reason == "intercept timeout" {
-				http.Error(w, "intercept timeout", http.StatusGatewayTimeout)
-			} else {
-				http.Error(w, "intercepted and dropped", http.StatusForbidden)
-			}
+	if isWebSocketUpgrade(r) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "websocket upgrade needs a hijackable connection", http.StatusInternalServerError)
 			return
 		}
-		if edited := result.Edited; edited != nil {
-			if edited.Method != "" {
-				flow.Request.Method = edited.Method
-				r.Method = edited.Method
-			}
-			if edited.URL != "" {
-				flow.Request.URL = edited.URL
-				if parsed, parseErr := url.Parse(edited.URL); parseErr == nil {
-					r.URL = parsed
-				}
-			}
-			if edited.Headers != nil {
-				flow.Request.Headers = edited.Headers
-				r.Header = http.Header(edited.Headers)
-			}
-			if edited.Body != nil {
-				flow.Request.Body = edited.Body
-				reqHead, reqTruncated = edited.Body, false
-			}
+		conn, bufrw, err := hj.Hijack()
+		if err != nil {
+			return
 		}
-	}
-
-	targetURL := r.URL
-	if !targetURL.IsAbs() {
-		targetURL = &url.URL{
-			Scheme:   "http",
-			Host:     r.Host,
-			Path:     r.URL.Path,
-			RawQuery: r.URL.RawQuery,
-		}
-	}
-
-	// The body may have been edited while intercepted, so its length comes
-	// from the bytes actually sent, not from the client's original request.
-	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL.String(), forwardBody(reqHead, reqTruncated, r.Body))
-	if err != nil {
-		flow.Error = err.Error()
-		flow.State = model.FlowFailed
-		p.finalizeFlow(flow, nil)
-		http.Error(w, "failed to create upstream request", http.StatusInternalServerError)
+		defer conn.Close()
+		p.relayWebSocket(in, conn, bufrw.Reader)
 		return
 	}
-	if reqTruncated {
-		// Streamed on unchanged: keep the client's declared length (-1 = chunked).
-		outReq.ContentLength = r.ContentLength
-	}
-	copyHeaders(outReq.Header, r.Header)
-	removeHopHeaders(outReq.Header)
-	outReq.RequestURI = ""
-
-	resp, err := p.transport.RoundTrip(outReq)
-	if err != nil {
-		flow.Error = err.Error()
-		flow.State = model.FlowFailed
-		p.finalizeFlow(flow, nil)
-		http.Error(w, "upstream request failed", http.StatusBadGateway)
-		return
-	}
-	defer resp.Body.Close()
-
-	respHead, respTruncated, err := readBodyPrefix(resp.Body, limit)
-	if err != nil {
-		flow.Error = err.Error()
-		flow.State = model.FlowFailed
-		p.finalizeFlow(flow, nil)
-		http.Error(w, "failed to read response body", http.StatusInternalServerError)
-		return
-	}
-
-	respMsg := &model.Message{
-		StatusCode:  resp.StatusCode,
-		HTTPVersion: formatHTTPVersion(resp.ProtoMajor, resp.ProtoMinor),
-		Headers:     cloneHeaders(resp.Header),
-		Body:        captured(respHead, respTruncated, limit),
-	}
-
-	flow.Response = respMsg
-	flow.State = model.FlowCompleted
-	flow.Duration = time.Since(start)
-	p.finalizeFlow(flow, nil)
-
-	outHeaders := w.Header()
-	copyHeaders(outHeaders, resp.Header)
-	removeHopHeaders(outHeaders)
-	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, forwardBody(respHead, respTruncated, resp.Body))
+	p.exchange(in, writerSink{w: w})
 }
 
 func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	flowID := newULID()
-
 	host := r.Host
 	if host == "" {
 		host = r.URL.Host
 	}
 
 	flow := &model.Flow{
-		ID:         flowID,
+		ID:         newULID(),
 		StartTime:  start,
 		ClientAddr: r.RemoteAddr,
 		Scheme:     "https",
 		Host:       host,
 		State:      model.FlowPending,
+		Source:     model.SourceProxy,
 	}
 	u := &url.URL{Scheme: "https", Host: host}
 	if p.scope != nil {
 		flow.ScopeStatus = p.scope.Status(u)
 	}
-	p.sendEvent(msg.FlowStarted{Flow: flow})
+	p.publish(msg.FlowStarted{Flow: flow})
 
-	if p.ca != nil && (p.scope == nil || p.scope.Evaluate(u)) {
-		p.mitmConnect(w, r, flow, host)
+	if p.ca != nil && (p.scope == nil || p.scope.Evaluate(u)) && !p.passThrough(host) {
+		hijacker, ok := w.(http.Hijacker)
+		if !ok {
+			p.failFlow(flow, "hijacking not supported")
+			http.Error(w, "hijacking not supported", http.StatusInternalServerError)
+			return
+		}
+		clientConn, bufrw, err := hijacker.Hijack()
+		if err != nil {
+			p.failFlow(flow, err.Error())
+			return
+		}
+		_, _ = clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+		// Wrap so TLS reads any bytes the HTTP server already buffered.
+		conn := &readBufferedConn{Conn: clientConn, br: bufrw.Reader}
+		p.serveMITM(r.Context(), conn, host, r.RemoteAddr, flow)
 		return
 	}
 
-	destConn, err := net.DialTimeout("tcp", host, 10*time.Second)
+	destConn, err := p.dialTunnel(r.Context(), host)
 	if err != nil {
-		flow.Error = err.Error()
-		flow.State = model.FlowFailed
-		p.finalizeFlow(flow, nil)
+		p.failFlow(flow, err.Error())
 		http.Error(w, "failed to connect to upstream", http.StatusBadGateway)
 		return
 	}
@@ -378,23 +444,23 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	hijacker, ok := w.(http.Hijacker)
 	if !ok {
 		destConn.Close()
-		flow.Error = "hijacking not supported"
-		flow.State = model.FlowFailed
-		p.finalizeFlow(flow, nil)
+		p.failFlow(flow, "hijacking not supported")
 		http.Error(w, "hijacking not supported", http.StatusInternalServerError)
 		return
 	}
 
-	clientConn, _, err := hijacker.Hijack()
+	clientConn, bufrw, err := hijacker.Hijack()
 	if err != nil {
 		destConn.Close()
-		flow.Error = err.Error()
-		flow.State = model.FlowFailed
-		p.finalizeFlow(flow, nil)
+		p.failFlow(flow, err.Error())
 		return
 	}
 
 	_, _ = clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+	if n := bufrw.Reader.Buffered(); n > 0 {
+		buffered, _ := bufrw.Reader.Peek(n)
+		_, _ = destConn.Write(buffered)
+	}
 
 	// Bidirectional tunnel copy. When either direction finishes, signal half-close
 	// (or close) on the destination so the opposite io.Copy does not hang forever.
@@ -417,6 +483,15 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 
 	flow.State = model.FlowCompleted
 	flow.Duration = time.Since(start)
+	if p.passThrough(host) {
+		flow.Tags = append(flow.Tags, "pass-through")
+	}
+	p.finalizeFlow(flow, nil)
+}
+
+func (p *Proxy) failFlow(flow *model.Flow, reason string) {
+	flow.Error = reason
+	flow.State = model.FlowFailed
 	p.finalizeFlow(flow, nil)
 }
 
@@ -426,29 +501,6 @@ func closeWriteOrClose(c net.Conn) {
 		return
 	}
 	_ = c.Close()
-}
-
-// HandleInterceptCommand processes a forward/drop command from the TUI.
-func (p *Proxy) HandleInterceptCommand(cmd msg.ForwardInterceptedFlow) {
-	p.decide(cmd.FlowID, InterceptResult{Action: "forward", Edited: cmd.Edited})
-}
-
-func (p *Proxy) HandleInterceptCommandDrop(cmd msg.DropInterceptedFlow) {
-	p.decide(cmd.FlowID, InterceptResult{Action: "drop"})
-}
-
-// decide delivers the decision for a paused flow. It is called on the UI
-// goroutine, so it must never block: the channel holds one decision, the
-// first one wins, and any later one for the same flow is discarded.
-func (p *Proxy) decide(flowID string, r InterceptResult) {
-	v, ok := p.interceptCh.Load(flowID)
-	if !ok {
-		return
-	}
-	select {
-	case v.(chan InterceptResult) <- r:
-	default:
-	}
 }
 
 func (p *Proxy) finalizeFlow(flow *model.Flow, resp *model.Message) {
@@ -462,12 +514,12 @@ func (p *Proxy) finalizeFlow(flow *model.Flow, resp *model.Message) {
 		flow.Duration = time.Since(flow.StartTime)
 	}
 	_ = p.store.SaveFlow(context.Background(), flow)
-	p.sendEvent(msg.FlowCompleted{Flow: flow})
+	p.publish(msg.FlowCompleted{Flow: flow})
 }
 
-func (p *Proxy) sendEvent(e tea.Msg) {
-	if prog := p.program.Load(); prog != nil {
-		prog.Send(e)
+func (p *Proxy) publish(e any) {
+	if b := p.bus.Load(); b != nil {
+		b.Publish(e)
 	}
 }
 
@@ -475,6 +527,9 @@ func newULID() string {
 	now := time.Now()
 	return ulid.MustNew(ulid.Timestamp(now), rand.Reader).String()
 }
+
+// NewID returns a new time-ordered flow ID (a ULID).
+func NewID() string { return newULID() }
 
 func cloneHeaders(h http.Header) map[string][]string {
 	if h == nil {
@@ -494,6 +549,14 @@ func copyHeaders(dst, src http.Header) {
 }
 
 func removeHopHeaders(h http.Header) {
+	// Headers named in Connection are hop-by-hop too (RFC 9110 §7.6.1).
+	for _, v := range h.Values("Connection") {
+		for _, name := range strings.Split(v, ",") {
+			if name = strings.TrimSpace(name); name != "" {
+				h.Del(name)
+			}
+		}
+	}
 	for _, name := range hopHeaders {
 		h.Del(name)
 	}

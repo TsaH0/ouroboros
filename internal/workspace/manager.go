@@ -48,6 +48,8 @@ type Manager struct {
 	width            int
 	height           int
 	waitingForWindow bool // Ctrl+w prefix active
+	zoomed           bool
+	globalHelp       string
 }
 
 // NewManager creates a new workspace manager.
@@ -297,6 +299,18 @@ func (m *Manager) SetStatus(s StatusBar) {
 	m.status = s
 }
 
+// ToggleZoom shows only the focused pane (again to restore the layout).
+func (m *Manager) ToggleZoom() {
+	m.zoomed = !m.zoomed
+	m.Resize(m.width, m.height)
+}
+
+// Zoomed reports whether the focused pane fills the workspace.
+func (m *Manager) Zoomed() bool { return m.zoomed }
+
+// SetGlobalHelp replaces the workspace-wide key hints in the help bar.
+func (m *Manager) SetGlobalHelp(s string) { m.globalHelp = s }
+
 // Update dispatches a message to all panes and handles keyboard routing.
 func (m *Manager) Update(msg tea.Msg) tea.Cmd {
 	switch v := msg.(type) {
@@ -426,16 +440,26 @@ func (m *Manager) View() string {
 		return ""
 	}
 
-	content := m.layout.Render()
-
 	focused := m.FocusedPane()
+	content := ""
+	if m.zoomed && focused != nil {
+		if focused.Width != m.width || focused.Height != m.height-2 {
+			NewLeaf(focused).Resize(m.width, m.height-2)
+		}
+		content = focused.Render()
+	} else {
+		content = m.layout.Render()
+	}
 
 	// Help bar — shows the focused pane's keybindings plus workspace-global keys.
 	helpText := ""
 	if focused != nil {
 		helpText = focused.View.HelpText()
 	}
-	workspaceKeys := "^h/j/k/l:focus ^w:split 0:hist 3:intercept 4:scope 5:recon N:newProj P:switchProj I:intercept :::cmd"
+	workspaceKeys := m.globalHelp
+	if workspaceKeys == "" {
+		workspaceKeys = "^h/j/k/l:focus ^w:split 1-9:tools ^p:palette ^s:send-to z:zoom ?:help"
+	}
 	if helpText != "" {
 		helpText += "  "
 	}

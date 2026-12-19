@@ -71,3 +71,34 @@ func TestMatcher_FirstRuleWins(t *testing.T) {
 		t.Error("expected second rule to match (deny)")
 	}
 }
+
+func TestResponseMatcherStatusAndContentType(t *testing.T) {
+	m := NewResponseMatcher([]ResponseRule{
+		{Allow: false, StatusMin: 300, StatusMax: 399},
+		{Allow: true, ContentType: regexp.MustCompile(`json`)},
+	})
+	mk := func(code int, ct string) *model.Flow {
+		return &model.Flow{Host: "a", Request: &model.Message{Method: "GET", URL: "http://a/"},
+			Response: &model.Message{StatusCode: code, Headers: map[string][]string{"Content-Type": {ct}}}}
+	}
+	if !m.EvaluateResponse(mk(200, "application/json")) {
+		t.Error("json 200 should be intercepted")
+	}
+	if m.EvaluateResponse(mk(302, "application/json")) {
+		t.Error("redirects are excluded by the first rule")
+	}
+	if m.EvaluateResponse(mk(200, "text/html")) {
+		t.Error("html matches no rule")
+	}
+	if m.EvaluateResponse(&model.Flow{Request: &model.Message{}}) {
+		t.Error("a flow without a response is never intercepted")
+	}
+}
+
+func TestMatcherRequestContentType(t *testing.T) {
+	m := NewMatcher([]Rule{{Allow: true, ContentType: regexp.MustCompile(`multipart`)}})
+	f := &model.Flow{Request: &model.Message{Method: "POST", Headers: map[string][]string{"content-type": {"multipart/form-data; b=1"}}}}
+	if !m.Evaluate(f) {
+		t.Error("expected match on request content type (case-insensitive header name)")
+	}
+}

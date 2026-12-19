@@ -162,6 +162,18 @@ type scopeOut struct {
 	Presets []PresetInfo `json:"presets"`
 }
 
+type findingsIn struct {
+	MinSeverity           string `json:"min_severity,omitempty" jsonschema:"info, low, medium, high or critical"`
+	Host                  string `json:"host,omitempty" jsonschema:"substring match on host"`
+	Status                string `json:"status,omitempty" jsonschema:"open, confirmed or false_positive"`
+	IncludeFalsePositives bool   `json:"include_false_positives,omitempty" jsonschema:"also return findings the user marked false positive"`
+	Limit                 int    `json:"limit,omitempty" jsonschema:"max results (default 50, max 500)"`
+}
+
+type findingsOut struct {
+	Findings []ScanFinding `json:"findings"`
+}
+
 func registerTools(s *mcp.Server, db *DB) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "overview",
@@ -306,6 +318,15 @@ func registerTools(s *mcp.Server, db *DB) {
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in reconIn) (*mcp.CallToolResult, reconOut, error) {
 		runs, err := db.ReconRuns(ctx, in.Target, in.Limit)
 		return nil, reconOut{Runs: runs}, err
+	})
+
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "list_findings",
+		Description: "Layer 3. Findings raised by Ouroboros' passive scanner and extensions (missing security headers, weak cookies, CORS, exposed secrets, verbose errors, reflected input, and similar), most severe first, with evidence and flow IDs. These come from observed traffic only; verify each one before reporting it. False positives the user marked are hidden by default.",
+		Annotations: readOnly("List findings"),
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in findingsIn) (*mcp.CallToolResult, findingsOut, error) {
+		f, err := db.Findings(ctx, in.MinSeverity, in.Host, in.Status, in.IncludeFalsePositives, in.Limit)
+		return nil, findingsOut{Findings: f}, err
 	})
 
 	mcp.AddTool(s, &mcp.Tool{

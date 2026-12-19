@@ -1,10 +1,13 @@
 package mcpserver
 
 import (
+	"unicode/utf8"
+
 	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"github.com/TsaH0/ouroboros/internal/blob"
 	"strings"
 )
 
@@ -51,8 +54,15 @@ func (f FlowFilter) apply(w *where) error {
 		}
 	}
 	if f.Search != "" {
+		// URL and headers are plain columns; bodies are compressed and are
+		// searched through the FTS5 trigram index, which needs 3+ characters.
 		p := likeContains(f.Search)
-		w.add(`(req_url LIKE ? ESCAPE '\' OR req_headers LIKE ? ESCAPE '\' OR CAST(req_body AS TEXT) LIKE ? ESCAPE '\' OR CAST(resp_body AS TEXT) LIKE ? ESCAPE '\')`, p, p, p, p)
+		if utf8.RuneCountInString(f.Search) >= 3 {
+			w.add(`(req_url LIKE ? ESCAPE '\' OR req_headers LIKE ? ESCAPE '\' OR resp_headers LIKE ? ESCAPE '\' OR flows.rowid IN (SELECT rowid FROM flows_fts WHERE flows_fts MATCH ?))`,
+				p, p, p, `"`+strings.ReplaceAll(f.Search, `"`, `""`)+`"`)
+		} else {
+			w.add(`(req_url LIKE ? ESCAPE '\' OR req_headers LIKE ? ESCAPE '\' OR resp_headers LIKE ? ESCAPE '\')`, p, p, p)
+		}
 	}
 	return nil
 }
@@ -74,7 +84,7 @@ type FlowSummary struct {
 
 const flowSummaryCols = `id, COALESCE(req_method,''), host, COALESCE(req_url,''),
 	COALESCE(resp_status,0), scope_status, state, duration_ns/1000000,
-	COALESCE(length(req_body),0), COALESCE(length(resp_body),0), start_time`
+	req_len, resp_len, start_time`
 
 func scanFlowSummary(rows *sql.Rows) (FlowSummary, error) {
 	var f FlowSummary
@@ -283,10 +293,10 @@ func (d *DB) Endpoints(ctx context.Context, filter FlowFilter, limit int) ([]End
 	}
 	w.add(`COALESCE(req_method,'') != ''`)
 	rows, err := db.QueryContext(ctx, `SELECT host, req_method,
-		CASE instr(req_url,'?') WHEN 0 THEN req_url ELSE substr(req_url,1,instr(req_url,'?')-1) END AS path,
+		CASE instr(req_url,'?') WHEN 0 THEN req_url ELSE substr(req_url,1,instr(req_url,'?')-1) END AS ep_path,
 		COUNT(*), COALESCE(GROUP_CONCAT(DISTINCT resp_status),''), MAX(scope_status), MAX(id), MAX(start_time)
-		FROM flows WHERE `+w.sql()+` GROUP BY host, req_method, path
-		ORDER BY COUNT(*) DESC, host, path LIMIT ?`, append(w.args, clampLimit(limit))...)
+		FROM flows WHERE `+w.sql()+` GROUP BY host, req_method, ep_path
+		ORDER BY COUNT(*) DESC, host, ep_path LIMIT ?`, append(w.args, clampLimit(limit))...)
 	if err != nil {
 		return nil, err
 	}
@@ -339,15 +349,21 @@ func (d *DB) loadFlow(ctx context.Context, idOrPrefix string) (*rawFlow, error) 
 		return nil, err
 	}
 	var f rawFlow
-	var reqH, respH, tags string
+	var reqH, respH, tags, codec string
 	err = db.QueryRowContext(ctx, `SELECT id, host, scheme, COALESCE(req_method,''), COALESCE(req_url,''),
-		COALESCE(req_version,''), COALESCE(req_headers,''), req_body,
-		COALESCE(resp_status,0), COALESCE(resp_version,''), COALESCE(resp_headers,''), resp_body,
-		scope_status, state, error, start_time, duration_ns/1000000, tags, notes
-		FROM flows WHERE id = ?`, id).Scan(&f.ID, &f.Host, &f.Scheme, &f.Method, &f.URL,
+		COALESCE(req_version,''), COALESCE(req_headers,''), b.req_body,
+		COALESCE(resp_status,0), COALESCE(resp_version,''), COALESCE(resp_headers,''), b.resp_body,
+		scope_status, state, error, start_time, duration_ns/1000000, tags, notes, COALESCE(b.codec,'none')
+		FROM flows LEFT JOIN flow_bodies b ON b.flow_id = flows.id WHERE id = ?`, id).Scan(&f.ID, &f.Host, &f.Scheme, &f.Method, &f.URL,
 		&f.ReqVersion, &reqH, &f.ReqBody, &f.Status, &f.RespVersion, &respH, &f.RespBody,
-		&f.Scope, &f.State, &f.Error, &f.StartTime, &f.DurationMS, &tags, &f.Notes)
+		&f.Scope, &f.State, &f.Error, &f.StartTime, &f.DurationMS, &tags, &f.Notes, &codec)
 	if err != nil {
+		return nil, err
+	}
+	if f.ReqBody, err = blob.Decode(codec, f.ReqBody); err != nil {
+		return nil, err
+	}
+	if f.RespBody, err = blob.Decode(codec, f.RespBody); err != nil {
 		return nil, err
 	}
 	f.ReqHeaders = decodeHeaders(reqH)

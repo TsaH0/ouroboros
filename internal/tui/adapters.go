@@ -109,7 +109,10 @@ func (v *scopeView) ID() string {
 	return "scope"
 }
 func (v *scopeView) Title() string { return "Scope" }
-func (v *scopeView) View() string  { return v.ScopeModel.View().Content }
+
+// OwnsKey keeps Scope's "I" (import all hosts) from opening the Inspector.
+func (v *scopeView) OwnsKey(k string) bool { return k == "I" }
+func (v *scopeView) View() string          { return v.ScopeModel.View().Content }
 func (v *scopeView) HelpText() string {
 	if v.ScopeModel.presetFocus {
 		return "tab: rules  n: new preset  enter: activate  d: delete  q: back"

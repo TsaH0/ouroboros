@@ -1,6 +1,14 @@
 package model
 
-import "time"
+import (
+	"bytes"
+	"fmt"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
 
 // ScopeStatus indicates whether a flow's target is within the authorized scope.
 type ScopeStatus string
@@ -22,6 +30,36 @@ const (
 	FlowFailed      FlowState = "failed"
 )
 
+// Source records which tool produced a flow. History shows proxy traffic;
+// the Logger shows every source.
+type Source string
+
+const (
+	SourceProxy     Source = "proxy"
+	SourceRepeater  Source = "repeater"
+	SourceIntruder  Source = "intruder"
+	SourceScanner   Source = "scanner"
+	SourceExtension Source = "extension"
+	SourceRecon     Source = "recon"
+)
+
+// Protocol is the client-facing application protocol of a flow.
+type Protocol string
+
+const (
+	ProtoHTTP1     Protocol = "http/1.1"
+	ProtoHTTP2     Protocol = "h2"
+	ProtoWebSocket Protocol = "ws"
+)
+
+// TLSInfo describes the client-side TLS session of an intercepted flow.
+type TLSInfo struct {
+	Version     string `json:"version"`
+	CipherSuite string `json:"cipher_suite"`
+	ServerName  string `json:"server_name"`
+	ALPN        string `json:"alpn"`
+}
+
 // Message represents a single HTTP request or response.
 type Message struct {
 	Method      string              `json:"method"`
@@ -30,24 +68,319 @@ type Message struct {
 	StatusCode  int                 `json:"status_code"`
 	Headers     map[string][]string `json:"headers"`
 	Body        []byte              `json:"body"`
+	// Raw holds the exact bytes seen on the wire (start line, headers in their
+	// original order and casing, then the captured body) when the transport
+	// preserved them. It is empty when only the parsed form is known; use
+	// WireBytes for a best-effort rendering in that case.
+	Raw []byte `json:"raw,omitempty"`
 }
 
 // Flow represents a single intercepted HTTP flow (request + response pair).
 type Flow struct {
+	ID           string        `json:"id"`
+	ProjectID    string        `json:"project_id"`
+	StartTime    time.Time     `json:"start_time"`
+	Duration     time.Duration `json:"duration"`
+	ClientAddr   string        `json:"client_addr"`
+	ServerAddr   string        `json:"server_addr"`
+	Scheme       string        `json:"scheme"`
+	Host         string        `json:"host"`
+	Port         int           `json:"port"`
+	Request      *Message      `json:"request"`
+	Response     *Message      `json:"response"`
+	Error        string        `json:"error"`
+	ScopeStatus  ScopeStatus   `json:"scope_status"`
+	State        FlowState     `json:"state"`
+	Tags         []string      `json:"tags"`
+	Notes        string        `json:"notes"`
+	Source       Source        `json:"source,omitempty"`
+	Protocol     Protocol      `json:"protocol,omitempty"`
+	TLS          *TLSInfo      `json:"tls,omitempty"`
+	ParentFlowID string        `json:"parent_flow_id,omitempty"`
+	// Partial is true when the flow was loaded from a metadata-only listing
+	// and its bodies and headers have not been fetched yet (see
+	// store.Store.GetFlow).
+	Partial bool `json:"-"`
+	// Summary carries list-level facts for a Partial flow (sizes, MIME) so
+	// tables can render without loading bodies.
+	Summary *FlowSummary `json:"-"`
+}
+
+// EffectiveSource returns the flow's Source, defaulting to proxy for records
+// written before the field existed.
+func (f *Flow) EffectiveSource() Source {
+	if f == nil || f.Source == "" {
+		return SourceProxy
+	}
+	return f.Source
+}
+
+// FlowSummary is the lean metadata row used by tables and paginated listings.
+// It never carries bodies.
+type FlowSummary struct {
 	ID          string        `json:"id"`
-	ProjectID   string        `json:"project_id"`
 	StartTime   time.Time     `json:"start_time"`
 	Duration    time.Duration `json:"duration"`
-	ClientAddr  string        `json:"client_addr"`
-	ServerAddr  string        `json:"server_addr"`
 	Scheme      string        `json:"scheme"`
 	Host        string        `json:"host"`
-	Port        int           `json:"port"`
-	Request     *Message      `json:"request"`
-	Response    *Message      `json:"response"`
-	Error       string        `json:"error"`
+	Method      string        `json:"method"`
+	URL         string        `json:"url"`
+	Path        string        `json:"path"`
+	Status      int           `json:"status"`
+	ReqLen      int           `json:"req_len"`
+	RespLen     int           `json:"resp_len"`
+	MIME        string        `json:"mime"`
+	Source      Source        `json:"source"`
+	Protocol    Protocol      `json:"protocol"`
 	ScopeStatus ScopeStatus   `json:"scope_status"`
 	State       FlowState     `json:"state"`
-	Tags        []string      `json:"tags"`
-	Notes       string        `json:"notes"`
+	Error       string        `json:"error,omitempty"`
+	Tags        []string      `json:"tags,omitempty"`
+	Notes       string        `json:"notes,omitempty"`
+	ParentID    string        `json:"parent_flow_id,omitempty"`
+}
+
+// Summarize derives the metadata row of a fully loaded flow.
+func Summarize(f *Flow) FlowSummary {
+	s := FlowSummary{
+		ID: f.ID, StartTime: f.StartTime, Duration: f.Duration, Scheme: f.Scheme,
+		Host: f.Host, Source: f.EffectiveSource(), Protocol: f.Protocol,
+		ScopeStatus: f.ScopeStatus, State: f.State, Error: f.Error, Tags: f.Tags,
+		Notes: f.Notes, ParentID: f.ParentFlowID,
+	}
+	if f.Request != nil {
+		s.Method = f.Request.Method
+		s.URL = f.Request.URL
+		s.Path = PathOf(f.Request.URL)
+		s.ReqLen = len(f.Request.Body)
+	}
+	if f.Response != nil {
+		s.Status = f.Response.StatusCode
+		s.RespLen = len(f.Response.Body)
+		s.MIME = MIMEOf(f.Response.Headers)
+	}
+	return s
+}
+
+// PathOf returns the path and query of a URL, or the input when unparsable.
+func PathOf(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	p := u.EscapedPath()
+	if p == "" {
+		p = "/"
+	}
+	if u.RawQuery != "" {
+		p += "?" + u.RawQuery
+	}
+	return p
+}
+
+// MIMEOf returns the lower-cased media type of a Content-Type header.
+func MIMEOf(h map[string][]string) string {
+	ct := HeaderGet(h, "Content-Type")
+	if i := strings.IndexByte(ct, ';'); i >= 0 {
+		ct = ct[:i]
+	}
+	return strings.ToLower(strings.TrimSpace(ct))
+}
+
+// HeaderGet returns the first value of a header, matching names
+// case-insensitively.
+func HeaderGet(h map[string][]string, name string) string {
+	for k, v := range h {
+		if strings.EqualFold(k, name) && len(v) > 0 {
+			return v[0]
+		}
+	}
+	return ""
+}
+
+// WireBytes returns the exact wire form of a request when it was captured,
+// otherwise a canonical HTTP/1.1 rendering with headers sorted by name.
+func (m *Message) WireBytes(isRequest bool) []byte {
+	if m == nil {
+		return nil
+	}
+	if len(m.Raw) > 0 {
+		return m.Raw
+	}
+	var b bytes.Buffer
+	version := m.HTTPVersion
+	if version == "" || version == "HTTP/2" {
+		version = "HTTP/1.1"
+	}
+	if isRequest {
+		target := m.URL
+		host := ""
+		if u, err := url.Parse(m.URL); err == nil && u.Host != "" {
+			target = u.RequestURI()
+			host = u.Host
+		}
+		fmt.Fprintf(&b, "%s %s %s\r\n", m.Method, target, version)
+		if host != "" && HeaderGet(m.Headers, "Host") == "" {
+			fmt.Fprintf(&b, "Host: %s\r\n", host)
+		}
+	} else {
+		fmt.Fprintf(&b, "%s %d %s\r\n", version, m.StatusCode, statusText(m.StatusCode))
+	}
+	names := make([]string, 0, len(m.Headers))
+	for k := range m.Headers {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	for _, k := range names {
+		for _, v := range m.Headers[k] {
+			fmt.Fprintf(&b, "%s: %s\r\n", k, v)
+		}
+	}
+	b.WriteString("\r\n")
+	b.Write(m.Body)
+	return b.Bytes()
+}
+
+func statusText(code int) string {
+	switch code {
+	case 200:
+		return "OK"
+	case 201:
+		return "Created"
+	case 204:
+		return "No Content"
+	case 301:
+		return "Moved Permanently"
+	case 302:
+		return "Found"
+	case 304:
+		return "Not Modified"
+	case 400:
+		return "Bad Request"
+	case 401:
+		return "Unauthorized"
+	case 403:
+		return "Forbidden"
+	case 404:
+		return "Not Found"
+	case 500:
+		return "Internal Server Error"
+	case 502:
+		return "Bad Gateway"
+	}
+	return strconv.Itoa(code)
+}
+
+// WSDirection is the direction of a WebSocket frame relative to the client.
+type WSDirection string
+
+const (
+	WSClientToServer WSDirection = "client_to_server"
+	WSServerToClient WSDirection = "server_to_client"
+)
+
+// WSMessage is one WebSocket frame relayed by the proxy. ConnID is the ID of
+// the flow that carried the upgrade handshake.
+type WSMessage struct {
+	ID        string      `json:"id"`
+	ConnID    string      `json:"conn_id"`
+	Host      string      `json:"host"`
+	Direction WSDirection `json:"direction"`
+	Opcode    int         `json:"opcode"`
+	Payload   []byte      `json:"payload"`
+	Truncated bool        `json:"truncated,omitempty"`
+	Time      time.Time   `json:"time"`
+}
+
+// OpcodeName returns the RFC 6455 name of a frame opcode.
+func (w *WSMessage) OpcodeName() string {
+	switch w.Opcode {
+	case 0:
+		return "continuation"
+	case 1:
+		return "text"
+	case 2:
+		return "binary"
+	case 8:
+		return "close"
+	case 9:
+		return "ping"
+	case 10:
+		return "pong"
+	}
+	return fmt.Sprintf("opcode-%d", w.Opcode)
+}
+
+// Severity ranks a Finding.
+type Severity string
+
+const (
+	SeverityInfo     Severity = "info"
+	SeverityLow      Severity = "low"
+	SeverityMedium   Severity = "medium"
+	SeverityHigh     Severity = "high"
+	SeverityCritical Severity = "critical"
+)
+
+// Rank orders severities for sorting and thresholds (info=0 … critical=4).
+func (s Severity) Rank() int {
+	switch s {
+	case SeverityLow:
+		return 1
+	case SeverityMedium:
+		return 2
+	case SeverityHigh:
+		return 3
+	case SeverityCritical:
+		return 4
+	}
+	return 0
+}
+
+// Confidence is how sure a check is about a Finding.
+type Confidence string
+
+const (
+	ConfidenceTentative Confidence = "tentative"
+	ConfidenceFirm      Confidence = "firm"
+	ConfidenceCertain   Confidence = "certain"
+)
+
+// FindingStatus is the triage state of a Finding.
+type FindingStatus string
+
+const (
+	FindingOpen          FindingStatus = "open"
+	FindingConfirmed     FindingStatus = "confirmed"
+	FindingFalsePositive FindingStatus = "false_positive"
+)
+
+// Finding is an issue raised by the audit engine or an extension. It is
+// shared by the TUI Issues workspace, the headless runner and the MCP server.
+type Finding struct {
+	ID          string        `json:"id"`
+	CheckID     string        `json:"check_id"`
+	Title       string        `json:"title"`
+	Severity    Severity      `json:"severity"`
+	Confidence  Confidence    `json:"confidence"`
+	Host        string        `json:"host"`
+	URL         string        `json:"url"`
+	FlowIDs     []string      `json:"flow_ids"`
+	Evidence    string        `json:"evidence"`
+	Detail      string        `json:"detail"`
+	Remediation string        `json:"remediation"`
+	Source      string        `json:"source"` // passive, active, extension
+	Status      FindingStatus `json:"status"`
+	Notes       string        `json:"notes,omitempty"`
+	CreatedAt   time.Time     `json:"created_at"`
+}
+
+// DedupKey identifies "the same issue" so repeated traffic does not raise it
+// twice: one finding per check, host and path (query excluded).
+func (f *Finding) DedupKey() string {
+	p := f.URL
+	if u, err := url.Parse(f.URL); err == nil {
+		p = u.Path
+	}
+	return f.CheckID + "|" + strings.ToLower(f.Host) + "|" + p
 }

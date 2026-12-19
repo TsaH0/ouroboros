@@ -26,43 +26,53 @@ Ouroboros brings the core workflow of **Burp Suite** and **Caido** into a fast, 
 
 ### Highlights
 
-- **HTTP/HTTPS MITM Proxy** (`127.0.0.1:8080`) with dynamic ECDSA leaf certificates, a bounded CA-scoped LRU cert cache, 10 MiB body capture caps, and clean graceful shutdown
-- **Burp/Caido-Style TUI Workbench** built on Bubble Tea v2 & Lip Gloss v2:
-  - Persistent top navigation bar (`[0] History`, `[3] Intercept`, `[4] Scope`, `[5] Recon`) with live intercept badge and proxy address
-  - **HTTP History** with real-time search (`/`), live side-by-side Request/Response split preview (`v`), response size & timing columns, and one-key cURL copy (`y`)
-  - **Flow Detail Inspector** with All/Request/Response tabs, syntax-highlighted headers, automatic gzip decompression, pretty/raw JSON toggle (`p`), and safe hex previews for binary payloads
-  - **Intercept Queue (`3`)** with floating request editor (`e`), forward (`f`), drop (`d`), and in-insert forward (`F5` / `Ctrl+J`)
-  - **Side-by-Side Repeater (`r`)** with Request/Response split layout, latency & size badges, `Host` header override support, opt-in Follow Redirects (`R`), and scope enforcement
-  - **Interactive Keyboard Reference (`?`)** and action toast notifications
+- **HTTP/HTTPS MITM Proxy** (`:8080` by default; pass `--proxy-addr 127.0.0.1:8080` to keep it off your LAN) with dynamic ECDSA leaf certificates, a bounded CA-scoped LRU cert cache, a 10 MiB per-body capture cap (larger bodies are still forwarded in full; History keeps the first 10 MiB), and clean graceful shutdown
+- **Proxy pipeline**: request and response interception, Match & Replace rules, session-handling macros, Starlark extension hooks, HTTP/2 (ALPN `h2`) to clients, WebSocket capture, TLS pass-through for pinned hosts, upstream HTTP/SOCKS5 chaining, and invisible (non-proxy-aware) mode. Raw wire bytes are kept exactly as sent.
+- **Burp/Caido-Style TUI Workbench** built on Bubble Tea v2 & Lip Gloss v2, with nine fixed workspaces:
+  `1` Target (site map) · `2` Proxy history · `3` Repeater · `4` Intercept · `5` Issues · `6` Decoder · `7` Comparer · `8` Logger · `9` Scope
+  - **Command palette** (`Ctrl+P` or `:`), **Send-To** menu (`Ctrl+S`), **`$EDITOR` handoff** (`Ctrl+E`), **Inspector** (`I`), and **pane zoom** (`z`)
+  - **HTTP History** with a filter language (`host:api status:4xx method:POST body~"token" -ext:js`), live Request/Response preview (`v`), and one-key cURL copy (`y`)
+  - **Multi-tab Repeater** with per-tab send history (`<` `>`), HTTP/2 toggle (`H`), timing breakdown (DNS / connect / TLS / TTFB), and every send recorded as a flow linked to its source
+  - **Passive scanner** (missing security headers, cookie flags, CORS, exposed secrets, verbose errors, reflected input, sensitive data in URLs, version banners, cleartext credentials, directory listings) feeding the **Issues** workspace with triage (confirm / false positive)
+  - **Decoder** (URL/HTML/Base64/hex/unicode/gzip/hashes/JWT, chained), **Comparer** (line/word/byte Myers diff), **Logger** (every request from every tool), **Sequencer** (token randomness from captured traffic: entropy and FIPS 140-2 tests)
 - **Scope & Project Management**: Host/path/URL/wildcard/regex rules, named presets, session-only toggles (`s`), and vim-style project persistence (`:w`, `:e`, `:ls`, `N`, `P`)
-- **Modular Recon Engine**: Concurrent provider pipeline (`subfinder`, `gau`, `waybackurls`, `whatweb`, `searchsploit`) with TTL-bounded caching and scope filtering
-- **Read-Only MCP Server (`ouroboros mcp`)**: Progressive 5-layer bug bounty triage over stdio for Claude Code, Cursor, Gemini CLI, and other MCP clients
+- **Modular Recon Engine**: Concurrent provider pipeline (`subfinder`, `gau`, `waybackurls`, `whatweb`, `searchsploit`) with TTL-bounded caching and scope filtering; discovered URLs appear in the Target site map
+- **Starlark extensions** (`~/.config/ouroboros/extensions/*.star`): sandboxed request/response hooks, passive checks, and palette actions with step and time limits
+- **Headless mode (`ouroboros headless`)** for CI: proxy plus passive scanner with a JSON findings report and `--fail-on <severity>` exit status
+- **Read-Only MCP Server (`ouroboros mcp`)**: Progressive 5-layer bug bounty triage over stdio for Claude Code, Cursor, Gemini CLI, and other MCP clients, including the scanner's findings (`list_findings`)
+
+Ouroboros does not include an Intruder-style attack engine or active (payload-sending) scan checks; every finding comes from traffic you generated yourself.
 
 ---
 
 ## Architecture
 
 ```text
-Browser / CLI Tool
-       │  HTTP / HTTPS (CONNECT + dynamic ECDSA MITM)
+Browser / CLI tool / test suite
+       │  HTTP · HTTPS (MITM, h2) · WebSocket · invisible · pass-through
        ▼
-┌──────────────────────────────────────────────────────────┐
-│  internal/proxy   (bounded body reads, LRU cert cache)   │
-└──────────┬─────────────────────────────────┬─────────────┘
-           │ live events                     │ WAL writes
-           ▼                                 ▼
-┌─────────────────────────┐     ┌──────────────────────────┐
-│  internal/tui           │     │  SQLite WAL              │
-│  History · Intercept    │◄───►│  ~/.config/ouroboros/    │
-│  Repeater · Scope ·     │     │    ouroboros.db          │
-│  Recon · Help (?)       │     └────────────┬─────────────┘
-└─────────────────────────┘                  │ query_only
-                                             ▼
-                                ┌──────────────────────────┐
-                                │  ouroboros mcp (stdio)   │
-                                │  Read-only LLM triage    │
-                                └──────────────────────────┘
+┌────────────────────────────────────────────────────────────────────┐
+│ internal/proxy  capture → request hooks → intercept → upstream →   │
+│                 response hooks → response intercept → record       │
+│   hooks: matchreplace · ext (Starlark) · session macros            │
+└──────────┬──────────────────────────────────────┬──────────────────┘
+           │ events (internal/bus, non-blocking)  │ flows (UPSERT)
+           ▼                                      ▼
+┌──────────────────────────────┐   ┌─────────────────────────────────┐
+│ internal/engine              │   │ SQLite WAL (schema v3)          │
+│  audit (passive) → findings  │──►│  flows · flow_bodies (zstd)     │
+│  sitemap · logger · repeater │   │  flows_fts (FTS5 trigram)       │
+└──────┬───────────────┬───────┘   │  findings · ws_messages         │
+       │ tui.Bridge    │           └───────────────┬─────────────────┘
+       ▼               ▼                           │ query_only
+┌──────────────┐ ┌──────────────────┐   ┌──────────▼───────────────┐
+│ internal/tui │ │ ouroboros        │   │ ouroboros mcp (stdio)    │
+│ workspaces   │ │ headless (CI)    │   │ read-only LLM triage     │
+│ 1–9 · palette│ └──────────────────┘   └──────────────────────────┘
+└──────────────┘
 ```
+
+The proxy has no UI dependency: it publishes events on `internal/bus`, and the TUI, the headless runner and the engine's consumers subscribe. Bodies are stored zstd-compressed in `flow_bodies`, and History/Logger filters compile to SQL with FTS5 for `body~` terms. The same parsed query also matches live flows in memory.
 
 ---
 
@@ -98,6 +108,22 @@ make build
 | `--memory` | `false` | Use bounded in-memory store instead of SQLite |
 | `--install-ca` | `false` | Print the local CA certificate PEM to stdout |
 | `--install-skill` | `false` | Install the offline Advisor skill (`--skill-dir` to customize) |
+| `--no-http2` | `false` | Do not offer HTTP/2 to intercepted clients |
+| `--upstream-proxy` | | Chain through `http://`, `https://`, `socks5://` or `socks5h://` (credentials in the URL) |
+| `--pass-through` | | Comma-separated host globs tunnelled without TLS interception (e.g. `*.apple.com`) |
+| `--invisible` | `false` | Also accept non-proxy-aware clients (Host header / TLS SNI routing) |
+| `--extensions` / `--no-extensions` | `~/.config/ouroboros/extensions` | Starlark extension directory / disable extensions |
+
+Command-line proxy options override the saved ones (set in the TUI under `:options`) for that run only.
+
+### Headless / CI
+
+```sh
+ouroboros headless --proxy-addr 127.0.0.1:8080 --duration 10m \
+  --findings-json findings.json --fail-on medium
+```
+
+Run your integration tests through the proxy; the exit status is 1 when an open finding at or above `--fail-on` exists. Findings marked false positive in the TUI don't count.
 
 ---
 
@@ -135,11 +161,15 @@ Press `?` at any time inside Ouroboros to open the interactive cheat sheet.
 
 | Key | Action |
 |---|---|
-| `0` / `3` / `4` / `5` | Open or focus HTTP History / Intercept Queue / Scope / Recon |
+| `1` … `9` | Target · Proxy history · Repeater · Intercept · Issues · Decoder · Comparer · Logger · Scope (focus if open) |
+| `0` | Open another HTTP History pane |
+| `Ctrl+P` / `:` | Command palette: workspaces, `recon`, `sequencer`, `match-replace`, `options`, `extensions`, plus `:w`, `:e`, `:ls`, `:clear`, `:wipe`, `:q` |
+| `Ctrl+S` | Send selected flow to Repeater / Comparer A·B / Decoder / Sequencer / Inspector / extension action |
+| `Ctrl+E` | Edit the selected request in `$EDITOR` (opens a Repeater tab); in Repeater edits the current tab; in Intercept edits a paused response |
+| `I` / `z` | Inspector (params, cookies, JWTs, smart decoding) / Zoom focused pane |
+| `T` | Toggle request interception ON/OFF (response interception: `:options`) |
 | `Ctrl+h` / `j` / `k` / `l` | Move focus between split panes |
 | `Ctrl+w` then `s` / `v` / `c` / `o` | Horizontal split / Vertical split / Close pane / Only focused pane |
-| `I` | Toggle global request interception ON/OFF |
-| `:` | Open vim-style command bar (`:w`, `:e`, `:ls`, `:clear`, `:wipe`, `:q`) |
 | `N` / `P` | Create new project / Open project switcher |
 | `?` | Toggle keyboard reference overlay |
 
@@ -148,7 +178,7 @@ Press `?` at any time inside Ouroboros to open the interactive cheat sheet.
 | Key | Action |
 |---|---|
 | `j` / `k` | Navigate flows (updates live Request/Response split preview) |
-| `/` | Live search filter across host, path, method, and status code (`Esc` clears) |
+| `/` | Filter: a plain word searches host, path, method and status; the query language supports `host:` `method:` `status:` (`404`, `4xx`, `>=400`, `400-599`) `path:` `ext:` `mime:` `source:` `in:scope` `tag:` and full-text `body~` `req~` `resp~` `header~`, with `-` to negate |
 | `v` / `Tab` | Toggle live split preview / Switch Request & Response preview tab |
 | `Enter` | Open full-screen Flow Detail (`Tab` cycles All/Req/Resp, `p` toggles JSON pretty-print) |
 | `r` | Send selected flow to side-by-side Repeater |
@@ -164,6 +194,40 @@ Press `?` at any time inside Ouroboros to open the interactive cheat sheet.
 | `f` / `d` | Forward or Drop an intercepted request (`F5` / `Ctrl+J` forwards from INSERT mode) |
 | `Enter` / `s` / `F5` | Send request in Repeater (`F5` / `Ctrl+J` works while in INSERT mode) |
 | `R` / `p` / `y` | Toggle Follow Redirects / Toggle JSON pretty-print / Copy edited request as `curl` |
+| `[` / `]` / `t` / `X` | Repeater tabs: previous / next / new (clone) / close |
+| `<` / `>` / `H` | Step through the tab's send history / Toggle HTTP/2 |
+
+### Tools
+
+| Workspace | Keys |
+|---|---|
+| `1` Target | `Enter`/`l` expand, `h` collapse, `/` filter; discovered-but-unrequested URLs are dimmed, `⚑n` marks issues |
+| `5` Issues | `s` cycle minimum severity, `c` confirm, `x` false positive, `o` reopen |
+| `6` Decoder | `i` edit input, `a` add a transform, `x` remove last, `c` clear chain, `y` copy output |
+| `7` Comparer | `m` lines / words / bytes, `w` swap, `j`/`k` scroll |
+| `8` Logger | `/` query (same language as History, e.g. `source:repeater`) |
+| `:options` | HTTP/2, response interception, passive scanner on/off and scope, TLS pass-through list, upstream proxy |
+| `:match-replace` | `a` add `part \| match \| replace \| regex(y/n) \| comment`, `space` toggle, `d` delete |
+
+### Extensions
+
+```python
+# ~/.config/ouroboros/extensions/tag.star
+NAME = "tagger"
+
+def on_request(req):              # dict: method, url, headers (name -> list), body
+    req["headers"]["X-Bug-Bounty"] = ["my-handle"]
+
+def passive_check(flow):          # return a list of finding dicts
+    r = flow["response"]
+    if r and "debug=true" in r["body"]:
+        return [{"title": "Debug flag in response", "severity": "low", "evidence": "debug=true"}]
+    return []
+
+ACTIONS = {"SHA-256 of URL": lambda flow: sha256(flow["request"]["url"])}
+```
+
+Scripts have no file, network or clock access. Each call is limited to 5M steps and 2 s; a failing hook is logged and never breaks traffic. Builtins: `log`, `json`, `b64encode`, `b64decode`, `url_encode`, `url_decode`, `sha256`.
 
 ---
 
@@ -195,8 +259,8 @@ Generic MCP client config:
 | Layer | Tools | Purpose |
 |---|---|---|
 | **1 Survey** | `overview`, `list_hosts`, `list_scope` | Project snapshot, host volume/errors, and active scope rules |
-| **2 Map** | `search_flows`, `list_endpoints`, `list_parameters`, `list_recon` | Attack-surface mapping, nested JSON/query/form parameter risk tagging, and stored recon runs |
-| **3 Triage** | `triage_summary`, `triage` | Single-pass classification across `injection`, `risky_params`, `server_errors`, `auth`, `sensitive_paths`, and `security_headers` (CORS/cookies/banners) |
+| **2 Map** | `search_flows`, `list_endpoints`, `list_parameters`, `list_recon` | Attack-surface mapping, nested JSON/query/form parameter risk tagging, and stored recon runs (`list_recon` is empty until recon runs are persisted; the TUI keeps them in memory today) |
+| **3 Triage** | `triage_summary`, `triage`, `list_findings` | Single-pass classification across `injection`, `risky_params`, `server_errors`, `auth`, `sensitive_paths`, and `security_headers` (CORS/cookies/banners); passive-scanner findings with evidence and flow IDs (false positives hidden) |
 | **4 Inspect** | `get_flow`, `get_flow_body`, `export_curl`, `compare_flows` | Paged body inspection, redacted `$OUROBOROS_*` cURL export, and structured header/body/timing diffs for IDOR & blind timing checks |
 | **5 Review** | `list_analyses` | Stored AI analyses with high-impact class filtering |
 

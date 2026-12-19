@@ -25,6 +25,8 @@ type MemoryStore struct {
 	vulns    []recon.Vulnerability
 	analyses []model.Analysis
 	settings map[string]string
+
+	extra memoryExtras
 }
 
 // NewMemoryStore creates a new MemoryStore bounded to defaultMaxMemoryFlows.
@@ -106,6 +108,9 @@ func (s *MemoryStore) ClearFlows(_ context.Context) error {
 	s.byID = make(map[string]*model.Flow)
 	s.flows = nil
 	s.analyses = nil
+	s.extra.mu.Lock()
+	s.extra.ws = nil
+	s.extra.mu.Unlock()
 	return nil
 }
 

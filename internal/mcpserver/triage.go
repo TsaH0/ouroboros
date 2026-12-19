@@ -1,6 +1,8 @@
 package mcpserver
 
 import (
+	"github.com/TsaH0/ouroboros/internal/blob"
+
 	"context"
 	"encoding/json"
 	"fmt"
@@ -158,10 +160,11 @@ func (d *DB) scanFlows(ctx context.Context, filter FlowFilter, bodySample int) (
 	if err := filter.apply(&w); err != nil {
 		return nil, false, err
 	}
+	// Bodies are stored compressed, so the sample is cut after decoding.
 	rows, err := db.QueryContext(ctx, `SELECT `+flowSummaryCols+`, COALESCE(req_headers,''), COALESCE(resp_headers,''),
-		substr(req_body, 1, ?), CASE WHEN resp_status >= 500 THEN CAST(substr(resp_body, 1, 300) AS TEXT) ELSE '' END
-		FROM flows WHERE `+w.sql()+` ORDER BY start_time DESC LIMIT ?`,
-		append(append([]any{bodySample}, w.args...), scanCap+1)...)
+		COALESCE(b.codec,'none'), b.req_body, CASE WHEN resp_status >= 500 THEN b.resp_body END
+		FROM flows LEFT JOIN flow_bodies b ON b.flow_id = flows.id WHERE `+w.sql()+` ORDER BY start_time DESC LIMIT ?`,
+		append(w.args, scanCap+1)...)
 	if err != nil {
 		return nil, false, err
 	}
@@ -169,12 +172,20 @@ func (d *DB) scanFlows(ctx context.Context, filter FlowFilter, bodySample int) (
 	var out []scannedFlow
 	for rows.Next() {
 		var s scannedFlow
-		var hdr, respHdr string
-		var snippet []byte
+		var hdr, respHdr, codec string
+		var reqBody, snippet []byte
 		if err := rows.Scan(&s.ID, &s.Method, &s.Host, &s.URL, &s.Status, &s.Scope, &s.State,
-			&s.DurationMS, &s.ReqBytes, &s.RespBytes, &s.CapturedAt, &hdr, &respHdr, &s.bodySample, &snippet); err != nil {
+			&s.DurationMS, &s.ReqBytes, &s.RespBytes, &s.CapturedAt, &hdr, &respHdr, &codec, &reqBody, &snippet); err != nil {
 			return nil, false, err
 		}
+		if reqBody, err = blob.Decode(codec, reqBody); err != nil {
+			return nil, false, err
+		}
+		if snippet, err = blob.Decode(codec, snippet); err != nil {
+			return nil, false, err
+		}
+		s.bodySample = reqBody[:min(len(reqBody), bodySample)]
+		snippet = snippet[:min(len(snippet), 300)]
 		s.reqHeaders = decodeHeaders(hdr)
 		s.respHeaders = decodeHeaders(respHdr)
 		s.respSnippet = strings.ToValidUTF8(string(snippet), "�")

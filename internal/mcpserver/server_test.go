@@ -88,6 +88,21 @@ func newFixtureDB(t *testing.T) (*DB, string) {
 		MatchMode: scope.MatchModeWildcard, Action: scope.ActionInclude, Enabled: true, Priority: 10, CreatedAt: base, UpdatedAt: base}); err != nil {
 		t.Fatalf("SaveScopeRule: %v", err)
 	}
+	for _, f := range []*model.Finding{
+		{ID: "fd-1", CheckID: "cors-misconfig", Title: "CORS reflects arbitrary origin", Severity: model.SeverityHigh, Confidence: model.ConfidenceFirm,
+			Host: "api.example.com", URL: "https://api.example.com/api/users", FlowIDs: []string{idUserA}, Evidence: "Access-Control-Allow-Origin: https://evil.test", Source: "passive", Status: model.FindingOpen, CreatedAt: base},
+		{ID: "fd-2", CheckID: "missing-security-headers", Title: "Missing security headers", Severity: model.SeverityLow, Confidence: model.ConfidenceCertain,
+			Host: "api.example.com", URL: "https://api.example.com/login", FlowIDs: []string{idLogin}, Source: "passive", Status: model.FindingOpen, CreatedAt: base},
+		{ID: "fd-3", CheckID: "version-disclosure", Title: "Server version disclosed", Severity: model.SeverityInfo, Confidence: model.ConfidenceCertain,
+			Host: "cdn.other.test", URL: "https://cdn.other.test/.git/config", FlowIDs: []string{idGit}, Source: "passive", Status: model.FindingOpen, CreatedAt: base},
+	} {
+		if _, err := st.SaveFinding(ctx, f); err != nil {
+			t.Fatalf("SaveFinding: %v", err)
+		}
+	}
+	if err := st.UpdateFinding(ctx, "fd-3", model.FindingFalsePositive, "CDN banner"); err != nil {
+		t.Fatal(err)
+	}
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +178,7 @@ func TestToolsAreRegisteredReadOnlyWithFlatSchemas(t *testing.T) {
 		"overview": true, "list_hosts": true, "list_scope": true, "search_flows": true, "list_endpoints": true,
 		"list_parameters": true, "triage_summary": true, "triage": true, "get_flow": true, "get_flow_body": true,
 		"export_curl": true, "compare_flows": true, "list_analyses": true,
-		"list_recon": true,
+		"list_recon": true, "list_findings": true,
 	}
 	var schema map[string]any
 	for tool, err := range cs.Tools(context.Background(), nil) {
@@ -715,5 +730,27 @@ func TestNestedJSONParamsAndSecurityHeadersTriage(t *testing.T) {
 		if !containsStr(f.Labels, want) {
 			t.Errorf("missing label %s in %v", want, f.Labels)
 		}
+	}
+}
+
+func TestListFindings(t *testing.T) {
+	db, _ := newFixtureDB(t)
+	cs := connect(t, db)
+	var out findingsOut
+	call(t, cs, "list_findings", nil, &out)
+	if len(out.Findings) != 2 || out.Findings[0].ID != "fd-1" || out.Findings[0].FlowIDs[0] != idUserA {
+		t.Fatalf("default listing (most severe first, false positives hidden): %+v", out.Findings)
+	}
+	call(t, cs, "list_findings", map[string]any{"min_severity": "medium"}, &out)
+	if len(out.Findings) != 1 || out.Findings[0].Severity != "high" {
+		t.Fatalf("min_severity: %+v", out.Findings)
+	}
+	call(t, cs, "list_findings", map[string]any{"include_false_positives": true}, &out)
+	if len(out.Findings) != 3 {
+		t.Fatalf("include_false_positives: %d", len(out.Findings))
+	}
+	call(t, cs, "list_findings", map[string]any{"host": "cdn", "status": "false_positive"}, &out)
+	if len(out.Findings) != 1 || out.Findings[0].Notes != "CDN banner" {
+		t.Fatalf("host+status: %+v", out.Findings)
 	}
 }

@@ -7,13 +7,11 @@ import (
 	"log"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"syscall"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
 
-	"github.com/TsaH0/ouroboros/internal/intercept"
 	"github.com/TsaH0/ouroboros/internal/proxy"
 	"github.com/TsaH0/ouroboros/internal/recon"
 	"github.com/TsaH0/ouroboros/internal/recon/providers/gau"
@@ -21,23 +19,28 @@ import (
 	"github.com/TsaH0/ouroboros/internal/recon/providers/subfinder"
 	"github.com/TsaH0/ouroboros/internal/recon/providers/wayback"
 	"github.com/TsaH0/ouroboros/internal/recon/providers/whatweb"
-	"github.com/TsaH0/ouroboros/internal/scope"
 	"github.com/TsaH0/ouroboros/internal/skill"
-	"github.com/TsaH0/ouroboros/internal/store"
 	"github.com/TsaH0/ouroboros/internal/tui"
 )
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "mcp" {
-		os.Exit(runMCP(os.Args[2:]))
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "mcp":
+			os.Exit(runMCP(os.Args[2:]))
+		case "headless":
+			os.Exit(runHeadless(os.Args[2:]))
+		}
 	}
 
 	installCA := flag.Bool("install-ca", false, "Print the CA certificate for browser installation")
 	installSkill := flag.Bool("install-skill", false, "Install Ouroboros Advisor skill to ~/.agents/skills")
 	skillDir := flag.String("skill-dir", "", "Skill install directory (default: ~/.agents/skills/ouroboros-advisor)")
-	proxyAddr := flag.String("proxy-addr", ":8080", "Proxy listen address")
-	dbPath := flag.String("db", "", "SQLite database path (default: ~/.config/ouroboros/ouroboros.db)")
-	memory := flag.Bool("memory", false, "Use in-memory store instead of SQLite")
+	core := addCoreFlags(flag.CommandLine)
+	flag.Usage = func() {
+		fmt.Fprintf(os.Stderr, "Usage: ouroboros [flags]\n       ouroboros headless [flags]   (no TUI; CI findings report)\n       ouroboros mcp [flags]        (MCP server for LLM agents)\n\nFlags:\n")
+		flag.PrintDefaults()
+	}
 	flag.Parse()
 
 	if *installCA {
@@ -54,86 +57,42 @@ func main() {
 		}
 		return
 	}
+	os.Exit(runTUI(core))
+}
 
+func runTUI(core *coreFlags) int {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	// Initialize store.
-	var st store.Store
-	if *memory {
-		st = store.NewMemoryStore()
-	} else {
-		path := *dbPath
-		if path == "" {
-			p, err := defaultDBPath()
-			if err != nil {
-				log.Fatalf("%v", err)
-			}
-			if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
-				log.Fatalf("create config dir: %v", err)
-			}
-			path = p
-		}
-		sqlStore, err := store.NewSQLiteStore(path)
-		if err != nil {
-			log.Fatalf("open database: %v", err)
-		}
-		st = sqlStore
+	st, err := core.openStore()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
 	}
 	defer st.Close()
 
-	// Initialize scope manager.
-	scopeMgr := scope.NewManager(st)
-	if err := scopeMgr.Load(ctx); err != nil {
-		log.Printf("warning: load scope rules: %v", err)
-	}
-	// Default wildcard scope: ensure '*' (all hosts) is in scope by default
-	// so all websites are in scope unless explicitly excluded.
-	if len(scopeMgr.Rules()) == 0 {
-		_, _ = scopeMgr.AddRule(ctx, scope.Rule{
-			Kind:      scope.RuleKindHost,
-			Pattern:   "*",
-			MatchMode: scope.MatchModeWildcard,
-			Action:    scope.ActionInclude,
-			Enabled:   true,
-			Priority:  0,
-			Note:      "Default wildcard scope (* all hosts)",
-		})
-	}
-
-	// Initialize intercept service (intercept nothing by default).
-	is := intercept.NewMatcher(nil)
-
-	// Initialize proxy.
-	pxy := proxy.New(st, nil, scopeMgr, is)
-
-	// Load or generate CA for MITM.
-	ca, err := proxy.LoadOrGenerateCA()
+	// Start-up warnings print before the TUI takes the terminal.
+	eng, err := core.newEngine(ctx, st, log.Printf)
 	if err != nil {
-		log.Printf("warning: could not load CA, MITM disabled: %v", err)
-	} else {
-		pxy.SetCA(ca)
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
 	}
+	defer eng.Close()
 
-	// Initialize TUI with store, proxy, and scope manager.
-	app := tui.NewAppModel(st, pxy, scopeMgr)
-	p := tea.NewProgram(app, tea.WithContext(ctx))
-
-	// Wire the program into the proxy so it can send events.
-	pxy.SetProgram(p)
-
-	// Initialize recon engine.
-	reconCache := recon.NewCache()
 	reconRunner := recon.DefaultCommandRunner{}
-	reconProviders := []recon.ProviderMetadata{
+	eng.Recon = recon.NewEngine(recon.NewCache(), reconRunner, []recon.ProviderMetadata{
 		{Provider: &subfinder.Provider{Runner: reconRunner}, Role: recon.RoleDiscovery, Timeout: 60},
 		{Provider: &gau.Provider{Runner: reconRunner}, Role: recon.RoleDiscovery, Timeout: 60},
 		{Provider: &wayback.Provider{Runner: reconRunner}, Role: recon.RoleDiscovery, Timeout: 60},
 		{Provider: &whatweb.Provider{Runner: reconRunner}, Role: recon.RoleEnrichment, Timeout: 30},
 		{Provider: &searchsploit.Provider{Runner: reconRunner}, Role: recon.RoleEnrichment, Timeout: 30},
-	}
-	reconEngine := recon.NewEngine(reconCache, reconRunner, reconProviders)
-	app.SetReconEngine(reconEngine)
+	})
+
+	app := tui.NewAppModel(st, eng.Proxy, eng.Scope)
+	app.SetEngine(eng)
+	p := tea.NewProgram(app, tea.WithContext(ctx))
+	stopBridge := tui.Bridge(eng.Bus, p)
+	defer stopBridge()
 
 	// LLM analysis is intentionally decoupled from the TUI. Agents connect
 	// through `ouroboros mcp` (see mcp.go), which reads the same database.
@@ -143,10 +102,10 @@ func main() {
 	// raw mode by a fatal log from a background goroutine.
 	runtimeLog, closeLog := openRuntimeLog()
 	defer closeLog()
-	proxyServer, err := startProxy(*proxyAddr, pxy, runtimeLog)
+	proxyServer, err := startProxy(*core.proxyAddr, eng.Proxy, runtimeLog, core.listenerWrap(eng.Proxy))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 	app.SetProxyAddr(proxyServer.Addr)
 	fmt.Fprintf(os.Stderr, "proxy listening on %s\n", proxyServer.Addr)
@@ -161,8 +120,9 @@ func main() {
 	}
 
 	// Shutdown proxy and unblock any paused intercepted requests.
-	pxy.Close()
+	eng.Proxy.Close()
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutdownCancel()
 	_ = proxyServer.Shutdown(shutdownCtx)
+	return 0
 }

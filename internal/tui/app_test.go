@@ -57,7 +57,7 @@ func TestHistoryShortcutsOpenScopeAndReturn(t *testing.T) {
 	sc := scopeWithWildcard(st)
 	app := NewAppModel(st, nil, sc)
 
-	if _, cmd := app.Update(appKey("4")); cmd != nil {
+	if _, cmd := app.Update(appKey("9")); cmd != nil {
 		t.Fatal("opening scope should not start a command")
 	}
 	panes := app.ws.Layout().Panes()
@@ -94,7 +94,7 @@ func TestScopeSpaceKeyTogglesRule(t *testing.T) {
 		t.Fatalf("add scope rule: %v", err)
 	}
 	app := NewAppModel(st, nil, sc)
-	app.Update(appKey("4"))
+	app.Update(appKey("9"))
 	if _, cmd := app.Update(appKey("space")); cmd != nil {
 		t.Fatal("space toggle should not return a command")
 	}
@@ -153,7 +153,7 @@ func TestGlobalKeyOpensHistoryFromScope(t *testing.T) {
 	app := NewAppModel(st, nil, sc)
 
 	// Open scope from history pane.
-	app.Update(appKey("4"))
+	app.Update(appKey("9"))
 	panes := app.ws.Layout().Panes()
 	if len(panes) != 2 {
 		t.Fatalf("pane count after scope = %d, want 2", len(panes))
@@ -179,8 +179,8 @@ func TestReconEditingSuppressesGlobalKeys(t *testing.T) {
 	sc := scopeWithWildcard(st)
 	app := NewAppModel(st, nil, sc)
 
-	// Open recon — target input is focused and editing.
-	app.Update(appKey("5"))
+	// Open recon from the command palette — target input is focused and editing.
+	openFromPalette(app, "recon")
 	if _, ok := app.ws.FocusedPane().View.(*reconView); !ok {
 		t.Fatalf("focused view = %T, want *reconView", app.ws.FocusedPane().View)
 	}
@@ -221,7 +221,7 @@ func TestGlobalKeyOpensScopeFromDetail(t *testing.T) {
 
 	// Close overlay, then 4 opens scope workspace pane.
 	app.closeFloating()
-	app.Update(appKey("4"))
+	app.Update(appKey("9"))
 	panes = app.ws.Layout().Panes()
 	if len(panes) != 2 {
 		t.Fatalf("pane count after scope spawn = %d, want 2", len(panes))
@@ -360,7 +360,7 @@ func TestGlobalImportFromHistoryWithScopeOpen(t *testing.T) {
 	app := NewAppModel(st, nil, sc)
 
 	// Open scope pane first (2 panes: history + scope).
-	app.Update(appKey("4"))
+	app.Update(appKey("9"))
 	if len(app.ws.Layout().Panes()) != 2 {
 		t.Fatalf("pane count after scope = %d, want 2", len(app.ws.Layout().Panes()))
 	}
@@ -543,4 +543,14 @@ func TestHistoryScopeToggleKey(t *testing.T) {
 	if hostRules != 1 {
 		t.Fatalf("literal host rules = %d, want 1 (no duplicates)", hostRules)
 	}
+}
+
+// openFromPalette runs a palette command the way a user would: Ctrl+P, type
+// the name, Enter.
+func openFromPalette(app *AppModel, name string) {
+	app.Update(ctrlKey('p'))
+	for _, r := range name {
+		app.Update(appKey(string(r)))
+	}
+	app.Update(appKey("enter"))
 }

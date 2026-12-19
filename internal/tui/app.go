@@ -16,6 +16,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
+	"github.com/TsaH0/ouroboros/internal/engine"
 	"github.com/TsaH0/ouroboros/internal/intercept"
 	"github.com/TsaH0/ouroboros/internal/model"
 	"github.com/TsaH0/ouroboros/internal/msg"
@@ -74,6 +75,10 @@ type AppModel struct {
 	proxyAddr string
 	showHelp  bool
 	toast     string
+	// Engine-backed tools (nil in unit tests that build a bare AppModel).
+	eng        *engine.Engine
+	sendTo     *sendToMenu
+	paletteIdx int
 }
 
 // SetProxyAddr records the proxy listen address for the top and status bars.
@@ -88,6 +93,9 @@ func (m *AppModel) SetReconEngine(engine *recon.Engine) {
 }
 
 func (m *AppModel) Init() tea.Cmd {
+	if m.eng != nil {
+		return toolTick()
+	}
 	return nil
 }
 
@@ -161,6 +169,11 @@ func (m *AppModel) Update(mgs tea.Msg) (tea.Model, tea.Cmd) {
 			return m.handleConfirmWipeKey(v)
 		}
 
+		// Send-To menu.
+		if m.sendTo != nil {
+			return m.handleSendToKey(v)
+		}
+
 		// Floating editor (detail/repeater for intercept) takes priority over panes.
 		if m.floating != nil {
 			return m.handleFloatingKey(v)
@@ -179,15 +192,26 @@ func (m *AppModel) Update(mgs tea.Msg) (tea.Model, tea.Cmd) {
 			return m.handleCommandKey(v)
 		}
 
-		// Enter command mode with ':' (unless focused pane is editing).
-		if key.Matches(v, key.NewBinding(key.WithKeys(":"))) {
+		// Enter command mode / palette with ':' or Ctrl+P (unless the
+		// focused pane is editing).
+		if key.Matches(v, key.NewBinding(key.WithKeys(":", "ctrl+p"))) {
 			focused := m.ws.FocusedPane()
 			if focused == nil || !focused.View.IsEditing() {
 				m.commandMode = true
+				m.paletteIdx = 0
 				m.commandInput = textinput.New()
 				m.commandInput.Prompt = ""
 				m.commandInput.Focus()
 				return m, textinput.Blink
+			}
+		}
+		// Ctrl+S Send-To and Ctrl+E $EDITOR work everywhere but insert mode.
+		if focused := m.ws.FocusedPane(); focused == nil || !focused.View.IsEditing() {
+			switch v.String() {
+			case "ctrl+s":
+				return m, m.openSendTo()
+			case "ctrl+e":
+				return m, m.handleEditorKey()
 			}
 		}
 
@@ -206,6 +230,32 @@ func (m *AppModel) Update(mgs tea.Msg) (tea.Model, tea.Cmd) {
 		if m.ws != nil {
 			cmd := m.ws.Update(v)
 			return m, cmd
+		}
+		return m, nil
+
+	case toastMsg:
+		m.toast = string(v)
+		return m, nil
+
+	case toolTickMsg:
+		var cmds []tea.Cmd
+		if m.ws != nil {
+			cmds = append(cmds, m.ws.Update(v))
+		}
+		return m, tea.Batch(append(cmds, toolTick())...)
+
+	case editorDoneMsg:
+		return m, m.handleEditorDone(v)
+
+	case msg.ResponseInterceptionRequired:
+		if v.Flow == nil {
+			return m, nil
+		}
+		m.ensureInterceptModel()
+		m.interceptModel.AddResponse(v.Flow)
+		if m.ws != nil && m.findView(is[*InterceptModel]) == nil {
+			pane := m.ws.SplitHSplit(m.interceptModel)
+			return m, pane.View.Init()
 		}
 		return m, nil
 
@@ -308,6 +358,9 @@ func (m *AppModel) Update(mgs tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(cmds...)
 
 	case reconResultMsg:
+		if m.eng != nil && v.summary != nil {
+			m.eng.AddReconSummary(v.summary)
+		}
 		if m.ws != nil {
 			return m, m.ws.Update(v)
 		}
@@ -352,6 +405,9 @@ func (m *AppModel) Update(mgs tea.Msg) (tea.Model, tea.Cmd) {
 			// or not), plus every other view of the now-released flow.
 			m.closeView(v.origin)
 			return m, m.finishInterceptedFlow(v.flow.ID)
+		}
+		if m.eng != nil {
+			return m, m.runRepeaterSend(v)
 		}
 		replay := m.repeaterSvc.Replay
 		if v.override {
@@ -576,6 +632,9 @@ func (m *AppModel) handleInterceptKey(v tea.KeyPressMsg) (bool, tea.Cmd) {
 		if flow == nil {
 			return true, nil
 		}
+		if im.IsResponse(flow.ID) && flow.Response != nil {
+			return true, openInEditor(flow.Response.WireBytes(false), editTargetResponse, flow)
+		}
 		// Open floating editable detail for the selected intercepted flow.
 		detail := NewDetailModel(flow, m.width, m.height)
 		return true, m.openFloating(&detailView{DetailModel: &detail, id: m.nextViewID("detail-float")})
@@ -585,7 +644,11 @@ func (m *AppModel) handleInterceptKey(v tea.KeyPressMsg) (bool, tea.Cmd) {
 			return true, nil
 		}
 		// Forward directly from queue without opening editor.
-		if m.proxy != nil {
+		if im.IsResponse(flow.ID) {
+			if rc, ok := m.proxy.(responseInterceptController); ok {
+				rc.HandleResponseCommand(msg.ForwardInterceptedResponse{FlowID: flow.ID})
+			}
+		} else if m.proxy != nil {
 			m.proxy.HandleInterceptCommand(msg.ForwardInterceptedFlow{FlowID: flow.ID})
 		}
 		return true, m.finishInterceptedFlow(flow.ID)
@@ -594,14 +657,22 @@ func (m *AppModel) handleInterceptKey(v tea.KeyPressMsg) (bool, tea.Cmd) {
 		if flow == nil {
 			return true, nil
 		}
-		if m.proxy != nil {
+		if im.IsResponse(flow.ID) {
+			if rc, ok := m.proxy.(responseInterceptController); ok {
+				rc.HandleResponseCommandDrop(msg.DropInterceptedResponse{FlowID: flow.ID})
+			}
+		} else if m.proxy != nil {
 			m.proxy.HandleInterceptCommandDrop(msg.DropInterceptedFlow{FlowID: flow.ID})
 		}
 		return true, m.finishInterceptedFlow(flow.ID)
 	case key.Matches(v, key.NewBinding(key.WithKeys("C"))):
 		// Clear all: drop all pending.
 		for _, f := range im.flows {
-			if m.proxy != nil {
+			if im.IsResponse(f.ID) {
+				if rc, ok := m.proxy.(responseInterceptController); ok {
+					rc.HandleResponseCommandDrop(msg.DropInterceptedResponse{FlowID: f.ID})
+				}
+			} else if m.proxy != nil {
 				m.proxy.HandleInterceptCommandDrop(msg.DropInterceptedFlow{FlowID: f.ID})
 			}
 		}
@@ -680,16 +751,20 @@ func (m *AppModel) handleGlobalKey(v tea.KeyPressMsg) (bool, tea.Cmd) {
 	if focused.View.IsEditing() {
 		return false, nil
 	}
-	switch {
-	case key.Matches(v, key.NewBinding(key.WithKeys("0"))):
+	k := v.String()
+	// Tool views claim the letters they use (Decoder's "i", Repeater's "t").
+	if owner, ok := focused.View.(keyOwner); ok && owner.OwnsKey(k) && !(len(k) == 1 && (k[0] >= '0' && k[0] <= '9' || k == "?")) {
+		return false, nil
+	}
+	switch k {
+	case "0":
+		// Legacy alias for 2 Proxy history: always opens a new History pane.
 		return true, m.openHistoryPane()
-	case key.Matches(v, key.NewBinding(key.WithKeys("4"))):
-		return true, m.openScopePane()
-	case key.Matches(v, key.NewBinding(key.WithKeys("5"))):
-		return true, m.openReconPane()
-	case key.Matches(v, key.NewBinding(key.WithKeys("i"))):
+	case "1", "2", "3", "4", "5", "6", "7", "8", "9":
+		return true, m.openWorkspace(k)
+	case "i":
 		return m.importSelectedFlowAsScope()
-	case key.Matches(v, key.NewBinding(key.WithKeys("N"))):
+	case "N":
 		// N: new project — prompt for name and save current scope rules.
 		m.ensureProjectStore()
 		m.creatingProject = true
@@ -698,23 +773,24 @@ func (m *AppModel) handleGlobalKey(v tea.KeyPressMsg) (bool, tea.Cmd) {
 		m.newProjectInput.Placeholder = "project name"
 		m.newProjectInput.Focus()
 		return true, textinput.Blink
-	case key.Matches(v, key.NewBinding(key.WithKeys("P"))):
+	case "P":
 		// P: project switcher picker.
 		m.ensureProjectStore()
 		m.openProjectPicker()
 		return true, nil
-	case key.Matches(v, key.NewBinding(key.WithKeys("I"))):
-		// I: toggle intercept (pause matching flows for forward/drop/edit).
-		m.setInterceptEnabled(!m.interceptEnabled)
-		if m.interceptEnabled {
-			m.toast = "● Intercept ON — matching requests will pause in queue (3)"
-		} else {
-			m.toast = "○ Intercept OFF"
+	case "T":
+		// T: toggle intercept (pause matching flows for forward/drop/edit).
+		return true, m.toggleIntercept()
+	case "I":
+		// I: Inspector for the selected flow.
+		if src := m.focusedFlowSource(); src != nil {
+			return true, m.openInspector(src.SelectedFlow())
 		}
+		return true, toast("Nothing selected to inspect")
+	case "z":
+		m.ws.ToggleZoom()
 		return true, nil
-	case key.Matches(v, key.NewBinding(key.WithKeys("3"))):
-		return true, m.openInterceptPane()
-	case key.Matches(v, key.NewBinding(key.WithKeys("?"))):
+	case "?":
 		m.showHelp = true
 		return true, nil
 	}
@@ -794,9 +870,17 @@ func (m *AppModel) handleCommandKey(v tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.commandInput.Blur()
 		return m.executeCommand(cmd)
 
+	case key.Matches(v, key.NewBinding(key.WithKeys("down", "ctrl+n"))):
+		m.paletteIdx = clampCursor(m.paletteIdx+1, len(m.paletteMatches(m.commandInput.Value())))
+		return m, nil
+	case key.Matches(v, key.NewBinding(key.WithKeys("up", "ctrl+p"))):
+		m.paletteIdx = clampCursor(m.paletteIdx-1, len(m.paletteMatches(m.commandInput.Value())))
+		return m, nil
+
 	default:
 		var cmd tea.Cmd
 		m.commandInput, cmd = m.commandInput.Update(v)
+		m.paletteIdx = 0
 		return m, cmd
 	}
 }
@@ -811,6 +895,11 @@ func (m *AppModel) handleCommandKey(v tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 func (m *AppModel) executeCommand(input string) (tea.Model, tea.Cmd) {
 	input = strings.TrimSpace(input)
 	if input == "" {
+		// Palette with nothing typed: run the highlighted entry.
+		ms := m.paletteMatches("")
+		if c := ms[clampCursor(m.paletteIdx, len(ms))]; c.run != nil {
+			return m, c.run(m)
+		}
 		return m, nil
 	}
 
@@ -901,6 +990,13 @@ func (m *AppModel) executeCommand(input string) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 	}
 
+	// Not a legacy command: run the highlighted palette entry.
+	if ms := m.paletteMatches(input); len(ms) > 0 {
+		if c := ms[clampCursor(m.paletteIdx, len(ms))]; c.run != nil {
+			return m, c.run(m)
+		}
+	}
+	m.toast = "Unknown command: " + parts[0]
 	return m, nil
 }
 
@@ -1293,7 +1389,7 @@ func (m AppModel) View() tea.View {
 	if m.interceptEnabled {
 		parts = append(parts, lipgloss.NewStyle().Foreground(lipgloss.Color(colRed)).Bold(true).Render("● INTERCEPT ON"))
 	} else {
-		parts = append(parts, lipgloss.NewStyle().Foreground(lipgloss.Color(colMuted)).Render("intercept: off (I)"))
+		parts = append(parts, lipgloss.NewStyle().Foreground(lipgloss.Color(colMuted)).Render("intercept: off (T)"))
 	}
 	if len(parts) > 0 {
 		statusBar = " " + strings.Join(parts, " | ")
@@ -1334,6 +1430,7 @@ func (m AppModel) View() tea.View {
 			}
 		}
 		if m.commandMode {
+			content = m.overlayBox(content, modalBox(stTitle.Render("Command palette")+stMuted.Render("  type to filter · ↑/↓ · enter · esc")+"\n"+m.renderPalette(), min(max(40, m.width-8), 100)))
 			lines := strings.Split(content, "\n")
 			if len(lines) > 0 {
 				lines = lines[:len(lines)-1]
@@ -1401,6 +1498,9 @@ func (m AppModel) View() tea.View {
 				}
 			}
 			content = strings.Join(merged, "\n") + helpAndStatus
+		}
+		if m.sendTo != nil {
+			content = m.overlayBox(content, modalBox(m.renderSendTo(), 62))
 		}
 		content = m.renderTopBar() + "\n" + content
 		return tea.View{Content: content, AltScreen: true}
@@ -1528,11 +1628,18 @@ func (m AppModel) renderTopBar() string {
 		interceptLabel = fmt.Sprintf("Intercept(%d)", pausedCount)
 	}
 
-	left := brand + " " +
-		tab("0", "History", focusedTitle == "HTTP History") +
-		tab("3", interceptLabel, focusedTitle == "Intercept") +
-		tab("4", "Scope", focusedTitle == "Scope") +
-		tab("5", "Recon", focusedTitle == "Recon")
+	left := brand + " "
+	for _, ws := range workspaceSlots {
+		name := ws.name
+		if ws.key == "4" {
+			name = interceptLabel
+		}
+		if m.width < 140 && ws.key != "4" {
+			// Compact labels on narrow terminals.
+			name = name[:min(len(name), 4)]
+		}
+		left += tab(ws.key, name, focusedTitle == ws.title)
+	}
 
 	var rightParts []string
 	if m.activeProject != "" {
@@ -1567,14 +1674,19 @@ func (m AppModel) renderHelpOverlay() string {
 	var b strings.Builder
 	b.WriteString("\n" + title + "\n")
 	b.WriteString(sec("Navigation & Workspaces"))
-	b.WriteString(row("0 / 3 / 4 / 5", "Open or focus History / Intercept / Scope / Recon"))
+	b.WriteString(row("1 … 9", "Target · Proxy · Repeater · Intercept · Issues · Decoder · Comparer · Logger · Scope"))
+	b.WriteString(row("0", "Open another HTTP History pane"))
+	b.WriteString(row("Ctrl+P or :", "Command palette (recon, sequencer, match-replace, options, extensions, …)"))
+	b.WriteString(row("Ctrl+S", "Send selected flow to Repeater / Comparer / Decoder / Sequencer / extension"))
+	b.WriteString(row("Ctrl+E", "Edit the selected request (or paused response) in $EDITOR"))
+	b.WriteString(row("I / z", "Inspector for the selected flow / zoom the focused pane"))
 	b.WriteString(row("Ctrl+h/j/k/l", "Move focus between split panes"))
 	b.WriteString(row("Ctrl+w s / v", "Horizontal / vertical split; Ctrl+w c close; Ctrl+w o only"))
 	b.WriteString(row("?", "Toggle this keyboard reference"))
 
 	b.WriteString(sec("HTTP History (Burp/Caido Inspector)"))
 	b.WriteString(row("j / k", "Move selection (updates live Request/Response split preview)"))
-	b.WriteString(row("/", "Live search filter (host, path, method, status code; esc clears)"))
+	b.WriteString(row("/", "Filter: text, or query language e.g. host:api status:4xx method:POST -ext:js"))
 	b.WriteString(row("v / tab", "Toggle live split preview / switch Request & Response preview tab"))
 	b.WriteString(row("Enter", "Open full-screen Flow Detail (tab: All/Req/Resp, p: pretty JSON)"))
 	b.WriteString(row("r", "Send selected flow to Repeater"))
@@ -1583,11 +1695,13 @@ func (m AppModel) renderHelpOverlay() string {
 	b.WriteString(row("C / D", "Clear display (keep DB) / wipe persisted history (with confirm)"))
 
 	b.WriteString(sec("Intercept & Repeater"))
-	b.WriteString(row("I", "Toggle global request interception ON/OFF"))
+	b.WriteString(row("T", "Toggle request interception ON/OFF (responses: :options)"))
 	b.WriteString(row("e / f / d", "Edit intercepted request / Forward / Drop"))
 	b.WriteString(row("i / esc", "Enter / exit INSERT mode in Repeater or Intercept editor"))
 	b.WriteString(row("enter / s / F5", "Send request in Repeater (F5 or Ctrl+J works in INSERT mode)"))
 	b.WriteString(row("R / p / y", "Toggle Follow Redirects / Pretty JSON / Copy edited cURL"))
+	b.WriteString(row("[ ] t X", "Repeater tabs: previous / next / new / close"))
+	b.WriteString(row("< > H", "Repeater: step through send history / toggle HTTP/2"))
 
 	b.WriteString(sec("Projects & Command Bar"))
 	b.WriteString(row("N / P", "New project / Switch saved project"))

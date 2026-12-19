@@ -59,3 +59,45 @@ type ScopePresetChangedMsg struct {
 	PresetID   string // new active preset ID (empty = global)
 	PresetName string // human-readable name for status bar
 }
+
+// --- Engine events added with the event bus ---
+
+// ResponseInterceptionRequired is emitted when a response matches the
+// response-intercept rules and is held until forwarded or dropped.
+type ResponseInterceptionRequired struct {
+	FlowID string
+	Flow   *model.Flow
+}
+
+// ForwardInterceptedResponse releases a held response. Edited, when non-nil,
+// replaces the status, headers and body sent to the client.
+type ForwardInterceptedResponse struct {
+	FlowID string
+	Edited *EditedResponse
+}
+
+// EditedResponse carries an edited response for intercept forward.
+type EditedResponse struct {
+	StatusCode int
+	Headers    map[string][]string
+	Body       []byte
+}
+
+// DropInterceptedResponse drops a held response; the client gets a 502.
+type DropInterceptedResponse struct {
+	FlowID string
+}
+
+// WSFrame is emitted for every WebSocket frame relayed by the proxy.
+type WSFrame struct {
+	Msg *model.WSMessage
+}
+
+// FindingRaised is emitted when the audit engine or an extension records a
+// new finding.
+type FindingRaised struct {
+	Finding *model.Finding
+}
+
+// SitemapChanged is emitted (coalesced) when the passive sitemap gains nodes.
+type SitemapChanged struct{}

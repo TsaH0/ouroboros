@@ -30,6 +30,8 @@ type RepeaterModel struct {
 	resp            *model.Message
 	respErr         error
 	respDuration    time.Duration
+	timing          string // DNS/connect/TLS/TTFB breakdown when available
+	http2           bool   // send with an h2-capable client (engine only)
 	sending         bool
 	prettyJSON      bool
 	followRedirects bool
@@ -118,6 +120,7 @@ func (m RepeaterModel) Update(mgs tea.Msg) (RepeaterModel, tea.Cmd) {
 	case repeaterResultMsg:
 		m.sending = false
 		m.respDuration = v.duration
+		m.timing = v.timing
 		setRepeaterResponse(&m, v.resp, v.err)
 		return m, nil
 	case repeaterScopeBlockMsg:
@@ -241,6 +244,7 @@ func (m RepeaterModel) sendCmdWith(override bool) tea.Cmd {
 	return func() tea.Msg {
 		return repeaterSendMsg{
 			override: override,
+			http2:    m.http2,
 			flow:     m.flow,
 			edits: repeater.Edits{
 				Method:          strings.TrimSpace(m.methodIn.Value()),
@@ -304,6 +308,9 @@ func (m RepeaterModel) renderResponseHeader(activeStyle lipgloss.Style) string {
 			lipgloss.NewStyle().Foreground(lipgloss.Color(colMuted)).Render(
 				fmt.Sprintf("%dms · %s", m.respDuration.Milliseconds(), formatByteSize(len(m.resp.Body)))),
 		)
+		if m.timing != "" {
+			meta += "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color(colMuted)).Render(m.timing)
+		}
 		return label + meta
 	}
 	return label
@@ -428,6 +435,7 @@ type repeaterSendMsg struct {
 	flow     *model.Flow
 	edits    repeater.Edits
 	override bool
+	http2    bool
 	origin   string
 }
 
@@ -441,7 +449,31 @@ type repeaterResultMsg struct {
 	resp     *model.Message
 	err      error
 	duration time.Duration
+	timing   string
+	flow     *model.Flow // recorded flow (engine sends only)
 	origin   string
+}
+
+// currentEdits returns the request as currently edited.
+func (m RepeaterModel) currentEdits() repeater.Edits {
+	return repeater.Edits{
+		Method:          strings.TrimSpace(m.methodIn.Value()),
+		URL:             strings.TrimSpace(m.urlIn.Value()),
+		Headers:         parseHeaders(m.headersIn.Value()),
+		Body:            []byte(m.bodyIn.Value()),
+		FollowRedirects: m.followRedirects,
+	}
+}
+
+// loadRequest fills the editor from a request message.
+func (m *RepeaterModel) loadRequest(r *model.Message) {
+	if r == nil {
+		return
+	}
+	m.methodIn.SetValue(r.Method)
+	m.urlIn.SetValue(r.URL)
+	m.headersIn.SetValue(renderHeaders(r.Headers))
+	m.bodyIn.SetValue(string(r.Body))
 }
 
 func renderHeaders(h map[string][]string) string {

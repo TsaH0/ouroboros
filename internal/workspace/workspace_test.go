@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"strings"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
@@ -227,5 +228,22 @@ func TestManager_ClosePaneByID(t *testing.T) {
 	m.ClosePane("p3")
 	if m.Layout() != nil || m.FocusedPane() != nil {
 		t.Fatal("closing every pane should leave an empty layout")
+	}
+}
+
+func TestZoomRendersOnlyTheFocusedPane(t *testing.T) {
+	m := NewManager()
+	a := m.AddPane(newTestView("a", "A"))
+	m.SplitHSplit(newTestView("b", "B"))
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 20})
+	m.FocusPane(a.ID)
+	m.ToggleZoom()
+	out := m.View()
+	if !strings.Contains(out, "a content") || strings.Contains(out, "b content") || a.Width != 80 {
+		t.Fatalf("zoom: width %d\n%s", a.Width, out)
+	}
+	m.ToggleZoom()
+	if out := m.View(); !strings.Contains(out, "b content") || a.Width == 80 {
+		t.Fatal("unzoom should restore the split size")
 	}
 }

@@ -22,6 +22,8 @@ type InterceptModel struct {
 	width  int
 	height int
 	store  store.Store
+	// responses marks flows paused at the response (not the request).
+	responses map[string]bool
 }
 
 func interceptColumns(width int) []table.Column {
@@ -118,9 +120,9 @@ func (m *InterceptModel) View() string {
 	header := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(colAccent)).
 		Render(fmt.Sprintf(" Intercept Queue — %d paused", count))
 	if count == 0 {
-		header += lipgloss.NewStyle().Foreground(lipgloss.Color(colMuted)).Render("  (I toggles intercept, new pauses pile here)")
+		header += lipgloss.NewStyle().Foreground(lipgloss.Color(colMuted)).Render("  (T toggles intercept; response intercept is in :options)")
 	} else {
-		header += lipgloss.NewStyle().Foreground(lipgloss.Color(colMuted)).Render("  enter: edit (floating)  f:forward  d:drop")
+		header += lipgloss.NewStyle().Foreground(lipgloss.Color(colMuted)).Render("  enter: edit  ^e: $EDITOR  f:forward  d:drop  C:drop all")
 	}
 	return header + "\n" + m.table.View()
 }
@@ -139,7 +141,26 @@ func (m *InterceptModel) AddFlow(flow *model.Flow) {
 	m.rebuildRows()
 }
 
+// AddResponse queues a flow whose response is paused.
+func (m *InterceptModel) AddResponse(flow *model.Flow) {
+	if flow == nil {
+		return
+	}
+	if m.responses == nil {
+		m.responses = map[string]bool{}
+	}
+	m.responses[flow.ID] = true
+	m.RemoveFlow(flow.ID)
+	m.responses[flow.ID] = true
+	m.flows = append(m.flows, flow)
+	m.rebuildRows()
+}
+
+// IsResponse reports whether the queued flow is paused at the response.
+func (m *InterceptModel) IsResponse(id string) bool { return m.responses[id] }
+
 func (m *InterceptModel) RemoveFlow(id string) {
+	delete(m.responses, id)
 	filtered := m.flows[:0]
 	for _, f := range m.flows {
 		if f.ID != id {
@@ -152,6 +173,7 @@ func (m *InterceptModel) RemoveFlow(id string) {
 
 func (m *InterceptModel) ClearAll() {
 	m.flows = nil
+	m.responses = nil
 	m.table.SetRows(nil)
 	m.table.UpdateViewport()
 }
@@ -183,6 +205,9 @@ func (m *InterceptModel) buildRow(flow *model.Flow) table.Row {
 		if len(path) > 60 {
 			path = path[:57] + "..."
 		}
+	}
+	if m.responses[flow.ID] && flow.Response != nil {
+		method = fmt.Sprintf("◀%d", flow.Response.StatusCode)
 	}
 	cols := m.table.Columns()
 	row := make(table.Row, 0, len(cols))

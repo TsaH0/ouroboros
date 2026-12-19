@@ -2,19 +2,20 @@ package proxy
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
-	"fmt"
+	"errors"
 	"io"
+	"log"
 	"net"
 	"net/http"
-	"net/url"
-	"strconv"
+	"net/http/httputil"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/TsaH0/ouroboros/internal/model"
-	"github.com/TsaH0/ouroboros/internal/msg"
 )
 
 // readBufferedConn wraps a net.Conn and a bufio.Reader, reading from the
@@ -31,38 +32,19 @@ func (r *readBufferedConn) Read(p []byte) (int, error) {
 	return r.Conn.Read(p)
 }
 
-func writeMITMError(bw *bufio.Writer, status int, msg string) {
-	body := msg + "\n"
-	_, _ = fmt.Fprintf(bw, "HTTP/1.1 %d %s\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
-		status, http.StatusText(status), len(body), body)
-	_ = bw.Flush()
-}
+// maxRequestHead bounds the request line plus headers read by the MITM loop.
+const maxRequestHead = 1 << 20
 
-// mitmConnect handles CONNECT with MITM interception.
-func (p *Proxy) mitmConnect(w http.ResponseWriter, r *http.Request, flow *model.Flow, host string) {
-	hijacker, ok := w.(http.Hijacker)
-	if !ok {
-		flow.Error = "hijacking not supported"
-		flow.State = model.FlowFailed
-		p.finalizeFlow(flow, nil)
-		http.Error(w, "hijacking not supported", http.StatusInternalServerError)
-		return
+// serveMITM terminates TLS on conn with a certificate for host (or the
+// client's SNI when host is empty, for invisible proxying) and serves the
+// decrypted HTTP/1.1 or h2 traffic through the pipeline. connectFlow, when
+// non-nil, is the CONNECT flow and records a failed handshake.
+func (p *Proxy) serveMITM(ctx context.Context, conn net.Conn, host, clientAddr string, connectFlow *model.Flow) {
+	defer conn.Close()
+	protos := []string{"http/1.1"}
+	if p.opts.Load().EnableHTTP2 {
+		protos = []string{"h2", "http/1.1"}
 	}
-
-	clientConn, bufrw, err := hijacker.Hijack()
-	if err != nil {
-		flow.Error = err.Error()
-		flow.State = model.FlowFailed
-		p.finalizeFlow(flow, nil)
-		return
-	}
-
-	// Wrap with buffered reader so TLS reads any data the HTTP server already buffered.
-	bufConn := &readBufferedConn{Conn: clientConn, br: bufrw.Reader}
-
-	// Send 200 before TLS handshake.
-	_, _ = clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
-
 	tlsConfig := &tls.Config{
 		MinVersion: tls.VersionTLS12,
 		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
@@ -74,245 +56,249 @@ func (p *Proxy) mitmConnect(w http.ResponseWriter, r *http.Request, flow *model.
 				sni = h
 			}
 			sni = strings.ToLower(strings.TrimSpace(sni))
+			if sni == "" {
+				return nil, errors.New("no SNI and no CONNECT host")
+			}
 			return SignHost(p.ca, sni)
 		},
-		NextProtos: []string{"http/1.1"},
+		NextProtos: protos,
 	}
 
-	tlsConn := tls.Server(bufConn, tlsConfig)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := tlsConn.HandshakeContext(ctx); err != nil {
-		errStr := err.Error()
-		lower := strings.ToLower(errStr)
-		isBrowserFault := strings.Contains(lower, "unknown authority") ||
-			strings.Contains(lower, "bad certificate") ||
-			strings.Contains(lower, "certificate signed by unknown") ||
-			strings.Contains(lower, "unknown ca") ||
-			strings.Contains(lower, "alert") ||
-			strings.Contains(lower, "eof") ||
-			strings.Contains(lower, "connection reset") ||
-			strings.Contains(lower, "broken pipe") ||
-			strings.Contains(lower, "no such host")
-		isTimeout := strings.Contains(lower, "timeout") || strings.Contains(lower, "deadline")
-		hint := "hint: install CA: go run ./cmd/ouroboros --install-ca | sudo tee /usr/local/share/ca-certificates/ouroboros.crt && sudo update-ca-certificates (or import ca.pem in browser); then restart browser"
-		fault := "browser"
-		if !isBrowserFault && !isTimeout && p.ca == nil {
-			fault = "proxy (CA not loaded)"
-			hint = "proxy fault: CA failed to load — check ~/.config/ouroboros/ca.pem"
-		} else if !isBrowserFault && strings.Contains(lower, "cert") {
-			fault = "proxy (cert gen)"
+	tlsConn := tls.Server(conn, tlsConfig)
+	hctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	err := tlsConn.HandshakeContext(hctx)
+	cancel()
+	if err != nil {
+		if connectFlow != nil {
+			connectFlow.Error = describeHandshakeError(host, err, p.ca != nil)
+			connectFlow.State = model.FlowFailed
+			p.finalizeFlow(connectFlow, nil)
 		}
-		if isTimeout {
-			fault = "browser/timeout"
-		}
-		flow.Error = "TLS handshake failed for " + host + ": " + errStr + " [" + fault + " fault] — " + hint
-		flow.State = model.FlowFailed
-		p.finalizeFlow(flow, nil)
-		clientConn.Close()
 		return
 	}
+	defer tlsConn.Close()
 
-	defer func() {
-		tlsConn.Close()
-		clientConn.Close()
-	}()
+	state := tlsConn.ConnectionState()
+	if host == "" {
+		host = net.JoinHostPort(state.ServerName, p.invisiblePort)
+	}
+	info := &model.TLSInfo{
+		Version:     tls.VersionName(state.Version),
+		CipherSuite: tls.CipherSuiteName(state.CipherSuite),
+		ServerName:  state.ServerName,
+		ALPN:        state.NegotiatedProtocol,
+	}
+	if state.NegotiatedProtocol == "h2" {
+		p.serveMITMHTTP2(tlsConn, host, clientAddr, info)
+		return
+	}
+	p.serveMITMHTTP1(ctx, tlsConn, host, clientAddr, info)
+}
 
-	// Read requests in a loop (HTTP/1.1 keep-alive).
+func describeHandshakeError(host string, err error, haveCA bool) string {
+	errStr := err.Error()
+	lower := strings.ToLower(errStr)
+	isBrowserFault := strings.Contains(lower, "unknown authority") ||
+		strings.Contains(lower, "bad certificate") ||
+		strings.Contains(lower, "certificate signed by unknown") ||
+		strings.Contains(lower, "unknown ca") ||
+		strings.Contains(lower, "alert") ||
+		strings.Contains(lower, "eof") ||
+		strings.Contains(lower, "connection reset") ||
+		strings.Contains(lower, "broken pipe") ||
+		strings.Contains(lower, "no such host")
+	isTimeout := strings.Contains(lower, "timeout") || strings.Contains(lower, "deadline")
+	hint := "hint: install CA: go run ./cmd/ouroboros --install-ca | sudo tee /usr/local/share/ca-certificates/ouroboros.crt && sudo update-ca-certificates (or import ca.pem in browser); then restart browser"
+	fault := "browser"
+	if !isBrowserFault && !isTimeout && !haveCA {
+		fault = "proxy (CA not loaded)"
+		hint = "proxy fault: CA failed to load — check ~/.config/ouroboros/ca.pem"
+	} else if !isBrowserFault && strings.Contains(lower, "cert") {
+		fault = "proxy (cert gen)"
+	}
+	if isTimeout {
+		fault = "browser/timeout"
+	}
+	return "TLS handshake failed for " + host + ": " + errStr + " [" + fault + " fault] — " + hint
+}
+
+// serveMITMHTTP1 reads requests in a keep-alive loop with its own parser so
+// the exact request head (header order, casing, spacing) is captured.
+func (p *Proxy) serveMITMHTTP1(ctx context.Context, tlsConn *tls.Conn, host, clientAddr string, info *model.TLSInfo) {
 	br := bufio.NewReader(tlsConn)
 	bw := bufio.NewWriter(tlsConn)
 	for {
 		_ = tlsConn.SetReadDeadline(time.Now().Add(30 * time.Second))
-		req, err := http.ReadRequest(br)
+		req, raw, err := readRequestHead(br)
 		if err != nil {
-			break // EOF or connection closed
+			if !errors.Is(err, io.EOF) && !isTimeoutErr(err) && !errors.Is(err, net.ErrClosed) {
+				writeMITMError(bw, http.StatusBadRequest, "malformed request")
+			}
+			return
 		}
 		_ = tlsConn.SetReadDeadline(time.Time{})
 
-		start := time.Now()
-		subFlowID := newULID()
-		reqHost := host
-
-		// Capture at most limit bytes. A longer body keeps its unread rest in
-		// req.Body, which is streamed upstream and drained by req.Body.Close()
-		// before the next keep-alive request is read.
-		limit := p.bodyLimit()
-		reqHead, reqTruncated, readErr := readBodyPrefix(req.Body, limit)
-		if readErr != nil {
-			req.Body.Close()
-			writeMITMError(bw, http.StatusBadRequest, "failed to read request body")
-			break
-		}
-		reqBody := captured(reqHead, reqTruncated, limit)
-
-		reqMsg := &model.Message{
-			Method:      req.Method,
-			URL:         "https://" + reqHost + req.URL.RequestURI(),
-			HTTPVersion: formatHTTPVersion(req.ProtoMajor, req.ProtoMinor),
-			Headers:     cloneHeaders(req.Header),
-			Body:        reqBody,
+		if strings.EqualFold(req.Header.Get("Expect"), "100-continue") {
+			_, _ = bw.WriteString("HTTP/1.1 100 Continue\r\n\r\n")
+			_ = bw.Flush()
 		}
 
-		subFlow := &model.Flow{
-			ID:         subFlowID,
-			StartTime:  start,
-			ClientAddr: r.RemoteAddr,
-			Scheme:     "https",
-			Host:       reqHost,
-			Request:    reqMsg,
-			State:      model.FlowPending,
+		in := &inbound{ctx: ctx, req: req, scheme: "https", host: host, proto: model.ProtoHTTP1,
+			tls: info, rawHead: raw, clientAddr: clientAddr}
+		if isWebSocketUpgrade(req) {
+			p.relayWebSocket(in, tlsConn, br)
+			return
 		}
-		if p.scope != nil {
-			scopeURL := &url.URL{Scheme: "https", Host: reqHost, Path: req.URL.Path}
-			subFlow.ScopeStatus = p.scope.Status(scopeURL)
-		}
-		p.sendEvent(msg.FlowStarted{Flow: subFlow})
-
-		// Check intercept.
-		var edited *msg.EditedRequest
-		if p.shouldIntercept(subFlow) {
-			subFlow.State = model.FlowIntercepted
-			_ = p.store.SaveFlow(context.Background(), subFlow)
-			p.sendEvent(msg.InterceptionRequired{FlowID: subFlow.ID})
-
-			result, reason := p.waitForIntercept(r.Context(), subFlow.ID)
-			if result.Action == "drop" {
-				subFlow.State = model.FlowDropped
-				if reason != "" {
-					subFlow.Error = reason
-				}
-				p.finalizeFlow(subFlow, nil)
-				if reason == "intercept timeout" {
-					writeMITMError(bw, http.StatusGatewayTimeout, "intercept timeout")
-				} else {
-					writeMITMError(bw, http.StatusForbidden, "intercepted and dropped")
-				}
-				break
-			}
-			edited = result.Edited
-
-			if edited != nil {
-				if edited.Method != "" {
-					req.Method = edited.Method
-					subFlow.Request.Method = edited.Method
-				}
-				if edited.URL != "" {
-					subFlow.Request.URL = edited.URL
-					if u, parseErr := url.Parse(edited.URL); parseErr == nil {
-						req.URL = u
-					}
-				}
-				if edited.Headers != nil {
-					req.Header = http.Header(edited.Headers)
-					subFlow.Request.Headers = edited.Headers
-				}
-				if edited.Body != nil {
-					reqHead, reqTruncated = edited.Body, false
-					subFlow.Request.Body = edited.Body
-				}
-			}
-		}
-
-		// Build upstream URL using local reqHost so editing one request's host
-		// never corrupts subsequent keep-alive requests on this connection.
-		targetURL := &url.URL{
-			Scheme:   "https",
-			Host:     reqHost,
-			Path:     req.URL.Path,
-			RawQuery: req.URL.RawQuery,
-		}
-		if edited != nil && edited.URL != "" {
-			if u, parseErr := url.Parse(edited.URL); parseErr == nil {
-				targetURL.Path = u.Path
-				targetURL.RawQuery = u.RawQuery
-				if u.Host != "" {
-					targetURL.Host = u.Host
-					reqHost = u.Host
-				}
-			}
-		}
-
-		// Forward upstream.
-		outReq, err := http.NewRequestWithContext(r.Context(), req.Method, targetURL.String(), forwardBody(reqHead, reqTruncated, req.Body))
-		if err != nil {
-			req.Body.Close()
-			subFlow.Error = err.Error()
-			subFlow.State = model.FlowFailed
-			p.finalizeFlow(subFlow, nil)
-			writeMITMError(bw, http.StatusBadGateway, "failed to create upstream request")
-			break
-		}
-		copyHeaders(outReq.Header, req.Header)
-		removeHopHeaders(outReq.Header)
-		outReq.ContentLength = int64(len(reqHead))
-		if reqTruncated {
-			// Streamed on unchanged: keep the client's declared length (-1 = chunked).
-			outReq.ContentLength = req.ContentLength
-		}
-		outReq.RequestURI = ""
-
-		resp, err := p.transport.RoundTrip(outReq)
-		if err != nil {
-			req.Body.Close()
-			subFlow.Error = err.Error()
-			subFlow.State = model.FlowFailed
-			p.finalizeFlow(subFlow, nil)
-			writeMITMError(bw, http.StatusBadGateway, "upstream request failed")
-			break
-		}
-
-		upstreamBody := resp.Body
-		respHead, respTruncated, respReadErr := readBodyPrefix(upstreamBody, limit)
-		if respReadErr != nil {
-			upstreamBody.Close()
-			req.Body.Close()
-			subFlow.Error = respReadErr.Error()
-			subFlow.State = model.FlowFailed
-			p.finalizeFlow(subFlow, nil)
-			writeMITMError(bw, http.StatusBadGateway, "failed to read upstream response")
-			break
-		}
-
-		respMsg := &model.Message{
-			StatusCode:  resp.StatusCode,
-			HTTPVersion: formatHTTPVersion(resp.ProtoMajor, resp.ProtoMinor),
-			Headers:     cloneHeaders(resp.Header),
-			Body:        captured(respHead, respTruncated, limit),
-		}
-
-		subFlow.Response = respMsg
-		subFlow.State = model.FlowCompleted
-		subFlow.Duration = time.Since(start)
-		p.finalizeFlow(subFlow, nil)
-
-		// Normalize the upstream response to the HTTP/1.1 client connection.
-		resp.Proto = "HTTP/1.1"
-		resp.ProtoMajor = 1
-		resp.ProtoMinor = 1
-		resp.Header.Del("Transfer-Encoding")
-		resp.TransferEncoding = nil
-		if !respTruncated || resp.ContentLength < 0 {
-			if respTruncated {
-				// Length unknown and too large to buffer: re-frame as chunked.
-				resp.TransferEncoding = []string{"chunked"}
-				resp.ContentLength = -1
-				resp.Header.Del("Content-Length")
-			} else {
-				resp.ContentLength = int64(len(respHead))
-			}
-		}
-		if resp.ContentLength >= 0 {
-			resp.Header.Set("Content-Length", strconv.FormatInt(resp.ContentLength, 10))
-		}
-		resp.Body = io.NopCloser(forwardBody(respHead, respTruncated, upstreamBody))
-		writeErr := resp.Write(bw)
-		upstreamBody.Close()
+		keep := p.exchange(in, &h1Sink{bw: bw, method: req.Method})
+		// Drain what the exchange did not consume so the next request
+		// starts at a message boundary.
+		_, drainErr := io.Copy(io.Discard, io.LimitReader(req.Body, 64<<20))
 		req.Body.Close()
-		if writeErr != nil {
-			break
-		}
-		if err := bw.Flush(); err != nil {
-			break
+		if !keep || drainErr != nil || req.Close {
+			return
 		}
 	}
 }
+
+func isTimeoutErr(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+// readRequestHead reads one request head byte-for-byte and parses it. The
+// returned request's Body reads the message body from br according to its
+// framing (Content-Length or chunked).
+func readRequestHead(br *bufio.Reader) (*http.Request, []byte, error) {
+	var head bytes.Buffer
+	for {
+		line, err := br.ReadSlice('\n')
+		if errors.Is(err, bufio.ErrBufferFull) {
+			head.Write(line)
+			if head.Len() > maxRequestHead {
+				return nil, nil, errors.New("request head too large")
+			}
+			continue
+		}
+		if err != nil {
+			if head.Len() > 0 && errors.Is(err, io.EOF) {
+				err = io.ErrUnexpectedEOF
+			}
+			return nil, nil, err
+		}
+		// RFC 9112 §2.2: ignore empty lines before the request line.
+		if head.Len() == 0 && (string(line) == "\r\n" || string(line) == "\n") {
+			continue
+		}
+		head.Write(line)
+		if head.Len() > maxRequestHead {
+			return nil, nil, errors.New("request head too large")
+		}
+		if string(line) == "\r\n" || string(line) == "\n" {
+			break
+		}
+	}
+	raw := head.Bytes()
+	req, err := http.ReadRequest(bufio.NewReader(bytes.NewReader(raw)))
+	if err != nil {
+		return nil, nil, err
+	}
+	switch {
+	case len(req.TransferEncoding) > 0 && req.TransferEncoding[0] == "chunked":
+		req.Body = &chunkedBody{r: httputil.NewChunkedReader(br), br: br}
+		req.ContentLength = -1
+	case req.ContentLength > 0:
+		req.Body = io.NopCloser(io.LimitReader(br, req.ContentLength))
+	default:
+		req.Body = http.NoBody
+	}
+	return req, raw, nil
+}
+
+// chunkedBody de-chunks a request body and, at its end, consumes the trailer
+// section so the connection is positioned at the next request.
+type chunkedBody struct {
+	r    io.Reader
+	br   *bufio.Reader
+	done bool
+}
+
+func (c *chunkedBody) Read(p []byte) (int, error) {
+	if c.done {
+		return 0, io.EOF
+	}
+	n, err := c.r.Read(p)
+	if errors.Is(err, io.EOF) {
+		c.done = true
+		for {
+			line, lerr := c.br.ReadSlice('\n')
+			if lerr != nil {
+				return n, lerr
+			}
+			if string(line) == "\r\n" || string(line) == "\n" {
+				break
+			}
+		}
+	}
+	return n, err
+}
+
+func (c *chunkedBody) Close() error { return nil }
+
+// serveMITMHTTP2 serves an h2 client connection with net/http's HTTP/2
+// server; each stream runs through the same exchange pipeline. The *tls.Conn
+// is handed over unwrapped because http.Server detects TLS (and so h2) by
+// its concrete type; ConnState tells us when it is gone.
+func (p *Proxy) serveMITMHTTP2(tlsConn *tls.Conn, host, clientAddr string, info *model.TLSInfo) {
+	l := newOneConnListener(tlsConn)
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			p.exchange(&inbound{ctx: r.Context(), req: r, scheme: "https", host: host,
+				proto: model.ProtoHTTP2, tls: info, clientAddr: clientAddr}, writerSink{w: w})
+		}),
+		IdleTimeout: 2 * time.Minute,
+		ErrorLog:    log.New(io.Discard, "", 0),
+		ConnState: func(_ net.Conn, st http.ConnState) {
+			if st == http.StateClosed || st == http.StateHijacked {
+				_ = l.Close()
+			}
+		},
+	}
+	go func() {
+		select {
+		case <-p.stopCh:
+			_ = srv.Close()
+		case <-l.closed:
+		}
+	}()
+	_ = srv.Serve(l)
+}
+
+// oneConnListener hands a single connection to http.Server, then blocks
+// Accept until closed, which ends Serve.
+type oneConnListener struct {
+	conn      net.Conn
+	once      sync.Once
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+func newOneConnListener(c net.Conn) *oneConnListener {
+	return &oneConnListener{conn: c, closed: make(chan struct{})}
+}
+
+func (l *oneConnListener) Accept() (net.Conn, error) {
+	var c net.Conn
+	l.once.Do(func() { c = l.conn })
+	if c != nil {
+		return c, nil
+	}
+	<-l.closed
+	return nil, net.ErrClosed
+}
+
+func (l *oneConnListener) Close() error {
+	l.closeOnce.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *oneConnListener) Addr() net.Addr { return l.conn.LocalAddr() }
