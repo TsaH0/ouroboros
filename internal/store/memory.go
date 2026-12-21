@@ -21,8 +21,6 @@ type MemoryStore struct {
 	rules    []scope.Rule
 	presets  []scope.Preset
 	reconBy  map[string]*recon.ReconSummary // target → latest summary
-	techs    []recon.Technology
-	vulns    []recon.Vulnerability
 	analyses []model.Analysis
 	settings map[string]string
 
@@ -86,20 +84,6 @@ func (s *MemoryStore) ListFlows(_ context.Context) ([]*model.Flow, error) {
 	result := make([]*model.Flow, len(s.flows))
 	copy(result, s.flows)
 	return result, nil
-}
-
-func (s *MemoryStore) DeleteFlow(_ context.Context, id string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.byID, id)
-	filtered := make([]*model.Flow, 0, len(s.flows))
-	for _, f := range s.flows {
-		if f.ID != id {
-			filtered = append(filtered, f)
-		}
-	}
-	s.flows = filtered
-	return nil
 }
 
 func (s *MemoryStore) ClearFlows(_ context.Context) error {
@@ -225,24 +209,6 @@ func (s *MemoryStore) GetRecon(_ context.Context, target string) (*recon.ReconSu
 		return nil, nil
 	}
 	return summary, nil
-}
-
-// --- Technologies ---
-
-func (s *MemoryStore) SaveTechnology(_ context.Context, runID string, t recon.Technology) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.techs = append(s.techs, t)
-	return nil
-}
-
-// --- Vulnerabilities ---
-
-func (s *MemoryStore) SaveVulnerability(_ context.Context, runID string, v recon.Vulnerability) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.vulns = append(s.vulns, v)
-	return nil
 }
 
 // --- Analyses ---

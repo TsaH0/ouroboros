@@ -110,14 +110,14 @@ func compilePattern(kind RuleKind, pattern string, mode MatchMode) (*regexp.Rege
 
 // wildcardToRegex converts a glob-style pattern to a regex.
 // * matches any sequence of characters, ? matches any single character.
-// When the pattern starts with "*." the leading ".*" is wrapped in an optional
-// group so that "*.example.com" also matches the bare "example.com".
+// A leading "*." is optional, so "*.example.com" also matches the bare
+// "example.com".
 func wildcardToRegex(pattern string) string {
-	if strings.HasPrefix(pattern, "*.") {
-		body := regexp.QuoteMeta(pattern[2:])
-		return "(.*\\." + body + "|" + body + ")"
-	}
 	var b strings.Builder
+	if rest, ok := strings.CutPrefix(pattern, "*."); ok {
+		b.WriteString(`(?:.*\.)?`)
+		pattern = rest
+	}
 	for _, c := range pattern {
 		switch c {
 		case '*':

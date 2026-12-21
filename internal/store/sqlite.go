@@ -375,22 +375,6 @@ func (s *SQLiteStore) GetRecon(ctx context.Context, target string) (*recon.Recon
 	return &summary, nil
 }
 
-// --- Technologies ---
-
-func (s *SQLiteStore) SaveTechnology(ctx context.Context, runID string, t recon.Technology) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO technologies (run_id, name, version, confidence, host, source) VALUES (?,?,?,?,?,?)`,
-		runID, t.Name, t.Version, t.Confidence, t.Host, t.Source)
-	return err
-}
-
-// --- Vulnerabilities ---
-
-func (s *SQLiteStore) SaveVulnerability(ctx context.Context, runID string, v recon.Vulnerability) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO vulnerabilities (run_id, cve, title, severity, exploit_ref, source) VALUES (?,?,?,?,?,?)`,
-		runID, v.CVE, v.Title, v.Severity, v.ExploitRef, v.Source)
-	return err
-}
-
 // --- Analyses ---
 
 func (s *SQLiteStore) SaveAnalysis(ctx context.Context, a *model.Analysis) error {

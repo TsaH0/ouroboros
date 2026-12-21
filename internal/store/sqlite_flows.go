@@ -397,21 +397,6 @@ func (s *SQLiteStore) QueryFlows(ctx context.Context, q FlowQuery) (*FlowPage, e
 	return page, nil
 }
 
-func (s *SQLiteStore) DeleteFlow(ctx context.Context, id string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `DELETE FROM flows_fts WHERE rowid = (SELECT rowid FROM flows WHERE id = ?)`, id); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM flows WHERE id = ?`, id); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
 func (s *SQLiteStore) ClearFlows(ctx context.Context) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -699,9 +684,4 @@ func (s *SQLiteStore) UpdateFinding(ctx context.Context, id string, status model
 		return fmt.Errorf("finding %s not found", id)
 	}
 	return nil
-}
-
-func (s *SQLiteStore) ClearFindings(ctx context.Context) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM findings`)
-	return err
 }

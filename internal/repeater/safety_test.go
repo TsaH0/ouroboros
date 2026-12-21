@@ -115,7 +115,7 @@ func TestUpstreamProxyIsUsed(t *testing.T) {
 	defer px.Close()
 	pu, _ := url.Parse(px.URL)
 	s := NewHTTPService(nil)
-	s.SetUpstreamProxy(func(*http.Request) (*url.URL, error) { return pu, nil }, nil)
+	s.SetUpstreamProxy(func(*http.Request) (*url.URL, error) { return pu, nil })
 	for _, h2 := range []bool{false, true} {
 		res, err := s.Send(context.Background(), nil, Edits{Method: "GET", URL: "http://target.invalid/a"}, h2, false)
 		if err != nil || string(res.Response.Body) != "via proxy http://target.invalid/a" {

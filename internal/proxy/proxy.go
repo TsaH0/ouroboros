@@ -99,8 +99,7 @@ type resolvedOptions struct {
 type interceptHolder struct{ svc intercept.Service }
 type respInterceptHolder struct{ svc intercept.ResponseService }
 
-// New builds a proxy. b may be nil (events are then discarded) and can be
-// set later with SetBus.
+// New builds a proxy. b may be nil; events are then discarded.
 func New(s store.Store, b *bus.Bus, sc scope.Service, is intercept.Service) *Proxy {
 	pxy := &Proxy{
 		store:         s,
@@ -158,9 +157,6 @@ func (p *Proxy) SetCA(ca *CACert) {
 // SetLogf sets where non-fatal errors, such as a flow that could not be saved,
 // are reported (default log.Printf). Call it before serving.
 func (p *Proxy) SetLogf(logf func(format string, args ...any)) { p.logf = logf }
-
-// SetBus replaces the event bus the proxy publishes to.
-func (p *Proxy) SetBus(b *bus.Bus) { p.bus.Store(b) }
 
 // SetInterceptService replaces the request intercept rules. It is called from
 // the UI goroutine while request goroutines read them, so the swap is atomic.

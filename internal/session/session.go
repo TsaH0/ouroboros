@@ -151,13 +151,6 @@ func (h *Handler) Rules() []Rule {
 	return append([]Rule(nil), h.rules...)
 }
 
-// Invalidate drops cached values (e.g. after a 401).
-func (h *Handler) Invalidate() {
-	h.mu.Lock()
-	h.cache = map[string]cached{}
-	h.mu.Unlock()
-}
-
 func (h *Handler) value(ctx context.Context, r *Rule) (string, error) {
 	key := r.ID + "|" + r.Name
 	h.mu.Lock()

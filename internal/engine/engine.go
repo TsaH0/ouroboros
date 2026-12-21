@@ -1,8 +1,8 @@
 // Package engine is the UI-agnostic core of Ouroboros. It owns the store,
 // the event bus, the proxy pipeline and every tool (Repeater, passive
 // scanner, sitemap, logger, Match & Replace, session handling, extensions,
-// recon) and wires them together through bus subscriptions. The TUI, the
-// headless runner and the MCP server are clients of the same engine.
+// recon) and wires them together through bus subscriptions. The TUI and the
+// headless runner are its clients; the MCP server only reads the database.
 package engine
 
 import (
@@ -121,7 +121,7 @@ func New(ctx context.Context, st store.Store, cfg Config) (*Engine, error) {
 	// Every tool leaves through the same upstream proxy as proxied traffic.
 	e.Sessions = session.New(session.NewClient(e.Proxy.UpstreamFor))
 	e.Repeater = repeater.NewHTTPService(e.Scope)
-	e.Repeater.SetUpstreamProxy(e.Proxy.UpstreamFor, e.Proxy.DialTunnel)
+	e.Repeater.SetUpstreamProxy(e.Proxy.UpstreamFor)
 	e.Repeater.SetRecorder(e.RecordFlow)
 	e.Repeater.SetSessionHandler(e.Sessions)
 	e.Audit = audit.New(st, e.Bus)

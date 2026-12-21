@@ -386,29 +386,6 @@ func TestEngine_AllProvidersFailReturnsDiagnostics(t *testing.T) {
 	}
 }
 
-func TestEngine_RunAsync(t *testing.T) {
-	providers := []ProviderMetadata{
-		{Provider: &mockProvider{name: "p1", delay: 10 * time.Millisecond, findings: []ReconFinding{
-			{Type: "host", Source: SourceSubfinder, Value: "async.example.com"},
-		}}, Role: RoleDiscovery, Timeout: 5},
-	}
-	cache := NewCache()
-	engine := NewEngine(cache, DefaultCommandRunner{}, providers)
-
-	resultCh := engine.RunAsync(context.Background(), "example.com")
-	select {
-	case result := <-resultCh:
-		if result.Err != nil {
-			t.Fatalf("async run: %v", result.Err)
-		}
-		if result.Summary.HostCount() != 1 {
-			t.Fatalf("async host count = %d", result.Summary.HostCount())
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("async run timed out")
-	}
-}
-
 // --- ReconSummary Tests ---
 
 func TestReconSummary_SortedEndpoints(t *testing.T) {
@@ -439,19 +416,6 @@ func TestReconSummary_InterestingEndpoints(t *testing.T) {
 	interesting := s.InterestingEndpoints()
 	if len(interesting) != 2 {
 		t.Fatalf("interesting count = %d, want 2", len(interesting))
-	}
-}
-
-func TestFormatSummary(t *testing.T) {
-	s := &ReconSummary{
-		Hosts:        []Host{{Hostname: "a.example.com"}},
-		Endpoints:    []Endpoint{{URL: "http://example.com/admin", Score: 100}},
-		Technologies: []Technology{{Name: "Apache", Host: "example.com"}},
-	}
-	got := FormatSummary(s)
-	want := "1 hosts, 1 endpoints (1 interesting), 1 technologies, 0 vulnerabilities"
-	if got != want {
-		t.Fatalf("FormatSummary = %q, want %q", got, want)
 	}
 }
 

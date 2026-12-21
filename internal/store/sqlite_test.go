@@ -128,18 +128,6 @@ func TestSQLiteStore_CRUD(t *testing.T) {
 		t.Errorf("recon host = %+v", loaded.Hosts)
 	}
 
-	// Technologies.
-	tech := recon.Technology{Name: "nginx", Version: "1.20", Host: "www.example.com", Source: "whatweb"}
-	if err := s.SaveTechnology(ctx, "run-1", tech); err != nil {
-		t.Fatalf("SaveTechnology: %v", err)
-	}
-
-	// Vulnerabilities.
-	vuln := recon.Vulnerability{CVE: "CVE-2023-1234", Title: "Test vuln", Source: "searchsploit"}
-	if err := s.SaveVulnerability(ctx, "run-1", vuln); err != nil {
-		t.Fatalf("SaveVulnerability: %v", err)
-	}
-
 	// Analyses.
 	analysis := &model.Analysis{
 		ID:        "analysis-1",

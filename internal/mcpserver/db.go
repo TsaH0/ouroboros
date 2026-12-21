@@ -47,9 +47,6 @@ func NewDB(path string) *DB {
 	return &DB{path: path}
 }
 
-// Path returns the configured database path.
-func (d *DB) Path() string { return d.path }
-
 // Close releases the underlying connection pool, if open.
 func (d *DB) Close() error {
 	d.mu.Lock()

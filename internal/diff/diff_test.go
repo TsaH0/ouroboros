@@ -32,8 +32,17 @@ func TestLinesMinimalEdit(t *testing.T) {
 	if ga, gb := rebuild(r); ga != a || gb != b {
 		t.Fatal("rebuild mismatch")
 	}
-	if !strings.Contains(r.Unified(), "- Set-Cookie: s=1") || !strings.Contains(r.Unified(), "+ HTTP/1.1 403 Forbidden") {
-		t.Fatal(r.Unified())
+	var added, removed string
+	for _, c := range r.Chunks {
+		switch c.Op {
+		case Insert:
+			added += c.Text
+		case Delete:
+			removed += c.Text
+		}
+	}
+	if added != "HTTP/1.1 403 Forbidden\n" || removed != "HTTP/1.1 200 OK\nSet-Cookie: s=1\n" {
+		t.Fatalf("added %q, removed %q", added, removed)
 	}
 }
 

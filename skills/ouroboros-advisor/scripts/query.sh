@@ -45,6 +45,47 @@ parse_flag() {
   echo "$default_val"
 }
 
+# Bodies are stored, usually zstd-compressed, in flow_bodies. Queries select
+# them as hex together with their codec, and decode_bodies turns that JSON back
+# into text. Set FIELD to print one field instead of JSON.
+REQ_BODY="(SELECT hex(b.req_body) FROM flow_bodies b WHERE b.flow_id = flows.id) AS req_body"
+RESP_BODY="(SELECT hex(b.resp_body) FROM flow_bodies b WHERE b.flow_id = flows.id) AS resp_body"
+CODEC="(SELECT b.codec FROM flow_bodies b WHERE b.flow_id = flows.id) AS body_codec"
+
+decode_bodies() {
+  if ! command -v python3 &>/dev/null || ! command -v zstd &>/dev/null; then
+    echo >&2 "Error: this command needs python3 and zstd to decode stored bodies."
+    exit 1
+  fi
+  python3 -c "
+import json, os, subprocess, sys
+
+rows = json.loads(sys.stdin.read() or '[]')
+for row in rows:
+    codec = row.pop('body_codec', None)
+    for name in ('req_body', 'resp_body'):
+        if row.get(name):
+            data = bytes.fromhex(row[name])
+            if codec == 'zstd':
+                data = subprocess.run(['zstd', '-dcq'], input=data, stdout=subprocess.PIPE, check=True).stdout
+            row[name] = data.decode('utf-8', 'replace')
+field = os.environ.get('FIELD')
+if field:
+    print((rows[0].get(field) or '') if rows else '')
+else:
+    json.dump(rows, sys.stdout, ensure_ascii=False)
+    print()
+"
+}
+
+# in_index prints a condition for flows whose indexed text (URL, headers and
+# decoded bodies) contains TEXT. The index only knows strings of 3 or more
+# characters.
+in_index() {
+  local text="${1//\"/\"\"}"
+  echo "flows.rowid IN (SELECT rowid FROM flows_fts WHERE flows_fts MATCH '\"${text//\'/\'\'}\"')"
+}
+
 case "$cmd" in
   # ══════════════════════════════════════════════════════════════════════════════
   # LAYER 1: PROJECT & TRAFFIC OVERVIEW
@@ -176,7 +217,9 @@ case "$cmd" in
     [[ -n "$status_arg" ]] && where="$where AND resp_status = '$status_arg'"
     [[ -n "$scope_arg" ]] && where="$where AND scope_status = '$scope_arg'"
     if [[ -n "$query_text" ]]; then
-      where="$where AND (req_url LIKE '%$query_text%' OR CAST(req_body AS TEXT) LIKE '%$query_text%' OR CAST(resp_body AS TEXT) LIKE '%$query_text%' OR req_headers LIKE '%$query_text%')"
+      match="req_url LIKE '%$query_text%' OR req_headers LIKE '%$query_text%'"
+      [[ ${#query_text} -ge 3 ]] && match="$match OR $(in_index "$query_text")"
+      where="$where AND ($match)"
     fi
 
     sqlite3 -json "$DB" "
@@ -253,7 +296,7 @@ case "$cmd" in
         lower(req_url) LIKE '%union%' OR lower(req_url) LIKE '%select%' OR lower(req_url) LIKE '%script%'
         OR lower(req_url) LIKE '%169.254.169.254%' OR lower(req_url) LIKE '%localhost%' OR lower(req_url) LIKE '%127.0.0.1%'
         OR lower(req_url) LIKE '%../%' OR lower(req_url) LIKE '%..%2f%' OR lower(req_url) LIKE '%etc/passwd%'
-        OR lower(CAST(req_body AS TEXT)) LIKE '%union%select%' OR lower(CAST(req_body AS TEXT)) LIKE '%<script%'
+        OR flows.rowid IN (SELECT rowid FROM flows_fts WHERE flows_fts MATCH 'req : (union AND select)') OR flows.rowid IN (SELECT rowid FROM flows_fts WHERE flows_fts MATCH 'req : \"<script\"')
     "
     echo ""
     echo "[2] High-Risk Parameter Patterns (SSRF/IDOR/Redirect/PrivEsc):"
@@ -302,8 +345,8 @@ case "$cmd" in
         resp_status,
         scope_status,
         CASE
-          WHEN lower(req_url) LIKE '%union%' OR lower(req_url) LIKE '%select%' OR lower(CAST(req_body AS TEXT)) LIKE '%union%select%' THEN 'SQL_INJECTION_PATTERN'
-          WHEN lower(req_url) LIKE '%script%' OR lower(CAST(req_body AS TEXT)) LIKE '%<script%' THEN 'XSS_PATTERN'
+          WHEN lower(req_url) LIKE '%union%' OR lower(req_url) LIKE '%select%' OR flows.rowid IN (SELECT rowid FROM flows_fts WHERE flows_fts MATCH 'req : (union AND select)') THEN 'SQL_INJECTION_PATTERN'
+          WHEN lower(req_url) LIKE '%script%' OR flows.rowid IN (SELECT rowid FROM flows_fts WHERE flows_fts MATCH 'req : \"<script\"') THEN 'XSS_PATTERN'
           WHEN lower(req_url) LIKE '%169.254.169.254%' OR lower(req_url) LIKE '%localhost%' OR lower(req_url) LIKE '%127.0.0.1%' THEN 'SSRF_PATTERN'
           WHEN lower(req_url) LIKE '%../%' OR lower(req_url) LIKE '%..%2f%' OR lower(req_url) LIKE '%etc/passwd%' THEN 'PATH_TRAVERSAL_PATTERN'
           ELSE 'ANOMALOUS_PAYLOAD'
@@ -314,7 +357,7 @@ case "$cmd" in
         lower(req_url) LIKE '%union%' OR lower(req_url) LIKE '%select%' OR lower(req_url) LIKE '%script%'
         OR lower(req_url) LIKE '%169.254.169.254%' OR lower(req_url) LIKE '%localhost%' OR lower(req_url) LIKE '%127.0.0.1%'
         OR lower(req_url) LIKE '%../%' OR lower(req_url) LIKE '%..%2f%' OR lower(req_url) LIKE '%etc/passwd%'
-        OR lower(CAST(req_body AS TEXT)) LIKE '%union%select%' OR lower(CAST(req_body AS TEXT)) LIKE '%<script%'
+        OR flows.rowid IN (SELECT rowid FROM flows_fts WHERE flows_fts MATCH 'req : (union AND select)') OR flows.rowid IN (SELECT rowid FROM flows_fts WHERE flows_fts MATCH 'req : \"<script\"')
       ORDER BY start_time DESC
       LIMIT 100;
     "
@@ -359,13 +402,14 @@ case "$cmd" in
         resp_status,
         duration_ns / 1000000 AS duration_ms,
         scope_status,
-        CAST(substr(resp_body, 1, 500) AS TEXT) AS response_snippet,
+        $RESP_BODY,
+        $CODEC,
         datetime(start_time) AS captured_at
       FROM flows
       WHERE resp_status >= 500
       ORDER BY start_time DESC
       LIMIT 50;
-    "
+    " | decode_bodies
     ;;
 
   triage-auth)
@@ -441,11 +485,12 @@ case "$cmd" in
         req_url,
         req_version,
         req_headers,
-        CAST(req_body AS TEXT) AS req_body,
+        $REQ_BODY,
+        $CODEC,
         resp_status,
         resp_version,
         resp_headers,
-        CAST(resp_body AS TEXT) AS resp_body,
+        $RESP_BODY,
         scope_status,
         state,
         error,
@@ -454,7 +499,7 @@ case "$cmd" in
       FROM flows
       WHERE id LIKE '%${id}%'
       LIMIT 1;
-    "
+    " | decode_bodies
     ;;
 
   body)
@@ -466,7 +511,8 @@ case "$cmd" in
     fi
     col="resp_body"
     [[ "$part" == "req" ]] && col="req_body"
-    sqlite3 "$DB" "SELECT CAST($col AS TEXT) FROM flows WHERE id LIKE '%${id}%' LIMIT 1;"
+    sqlite3 -json "$DB" "SELECT $REQ_BODY, $RESP_BODY, $CODEC FROM flows WHERE id LIKE '%${id}%' LIMIT 1;" |
+      FIELD="$col" decode_bodies
     ;;
 
   headers)
@@ -488,9 +534,9 @@ case "$cmd" in
       exit 1
     fi
     flow_json="$(sqlite3 -json "$DB" "
-      SELECT req_method, req_url, scheme, host, req_headers, CAST(req_body AS TEXT) as req_body
+      SELECT req_method, req_url, scheme, host, req_headers, $REQ_BODY, $CODEC
       FROM flows WHERE id LIKE '%${id}%' LIMIT 1;
-    ")"
+    " | decode_bodies)"
 
     if [[ "$flow_json" == "[]" || -z "$flow_json" ]]; then
       echo >&2 "Flow not found: $id"
@@ -546,11 +592,11 @@ print(' '.join(shlex.quote(c) for c in cmd))
     fi
     sqlite3 -json "$DB" "
       SELECT id, req_method, host, req_url, resp_status, scope_status,
-             req_headers, CAST(req_body AS TEXT) as req_body,
-             resp_headers, CAST(resp_body AS TEXT) as resp_body
+             req_headers, $REQ_BODY,
+             resp_headers, $RESP_BODY, $CODEC
       FROM flows WHERE id LIKE '%${id1}%' OR id LIKE '%${id2}%'
       ORDER BY start_time;
-    "
+    " | decode_bodies
     ;;
 
   # ══════════════════════════════════════════════════════════════════════════════

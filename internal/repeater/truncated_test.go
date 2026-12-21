@@ -32,14 +32,6 @@ func TestOversizedResponseIsMarkedTruncated(t *testing.T) {
 		if got := res.Flow.HasTag(model.TagResponseTruncated); got != want || len(res.Response.Body) != 16 {
 			t.Errorf("Send %s: truncated=%v len=%d, want %v and 16", path, got, len(res.Response.Body), want)
 		}
-		target, _ := TargetFromURL(srv.URL)
-		raw, err := s.SendRaw(context.Background(), target, []byte("GET "+path+" HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"), "", false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := raw.Flow.HasTag(model.TagResponseTruncated); got != want || len(raw.Response.Body) != 16 {
-			t.Errorf("SendRaw %s: truncated=%v len=%d, want %v and 16", path, got, len(raw.Response.Body), want)
-		}
 	}
 }
 

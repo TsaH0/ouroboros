@@ -53,11 +53,6 @@ func (e *Engine) emit(u ProgressUpdate) {
 	}
 }
 
-// SetDefaultTimeout configures the default per-provider timeout.
-func (e *Engine) SetDefaultTimeout(d time.Duration) {
-	e.defaultTimeout = d
-}
-
 // ValidateTarget trims target and rejects values the external tools would not
 // read as a single host or URL: one starting with "-" would be taken as a
 // command-line option.
@@ -195,25 +190,6 @@ func (e *Engine) Run(ctx context.Context, target string) (*ReconSummary, error) 
 	return summary, nil
 }
 
-// RunAsync starts the pipeline in a goroutine and returns immediately.
-// The summary is delivered via the returned channel. Progress updates
-// flow through ProgressChan().
-func (e *Engine) RunAsync(ctx context.Context, target string) <-chan RunResult {
-	resultCh := make(chan RunResult, 1)
-	go func() {
-		summary, err := e.Run(ctx, target)
-		resultCh <- RunResult{Summary: summary, Err: err}
-		close(resultCh)
-	}()
-	return resultCh
-}
-
-// RunResult carries the pipeline result.
-type RunResult struct {
-	Summary *ReconSummary
-	Err     error
-}
-
 // normalizeFindings converts raw provider findings into a unified summary.
 func normalizeFindings(target string, findings []ReconFinding) *ReconSummary {
 	var (
@@ -272,13 +248,4 @@ func normalizeFindings(target string, findings []ReconFinding) *ReconSummary {
 		Vulnerabilities: DeduplicateVulns(vulns),
 		CreatedAt:       time.Now(),
 	}
-}
-
-// FormatSummary returns a human-readable one-liner for a summary.
-func FormatSummary(s *ReconSummary) string {
-	if s == nil {
-		return "no results"
-	}
-	return fmt.Sprintf("%d hosts, %d endpoints (%d interesting), %d technologies, %d vulnerabilities",
-		s.HostCount(), s.EndpointCount(), len(s.InterestingEndpoints()), s.TechCount(), s.VulnCount())
 }

@@ -61,3 +61,28 @@ func TestStoredInvalidRuleFailsClosedUntilRemoved(t *testing.T) {
 		t.Fatalf("status = %s, want in scope once the broken rule is gone", got)
 	}
 }
+
+// Wildcards after a leading "*." were taken literally, so an exclusion such as
+// "*.corp.*" protected nothing.
+func TestWildcardsAfterALeadingStarDot(t *testing.T) {
+	for _, tc := range []struct {
+		pattern, host string
+		want          Status
+	}{
+		{"*.shop.*", "api.shop.com", StatusInScope},
+		{"*.shop.*", "shop.com", StatusInScope},
+		{"*.api-?.shop.com", "x.api-1.shop.com", StatusInScope},
+		{"*.shop.com", "a.b.shop.com", StatusInScope},
+		{"*.shop.com", "shop.com", StatusInScope},
+		{"*.shop.com", "notshop.com", StatusUnknown},
+		{"*.shop.com", "shopxcom", StatusUnknown},
+	} {
+		m, err := NewMatcher([]Rule{{ID: "1", Kind: RuleKindHost, Pattern: tc.pattern, MatchMode: MatchModeWildcard, Action: ActionInclude, Enabled: true}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := m.HostStatus(tc.host); got != tc.want {
+			t.Errorf("%s on %s = %s, want %s", tc.pattern, tc.host, got, tc.want)
+		}
+	}
+}

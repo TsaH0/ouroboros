@@ -226,23 +226,3 @@ func backtrack(trace [][]int, a, b []string, d int) []edit {
 	}
 	return out
 }
-
-// Unified renders a line diff as unified-style text (no hunk headers).
-func (r Result) Unified() string {
-	var b strings.Builder
-	for _, c := range r.Chunks {
-		prefix := "  "
-		switch c.Op {
-		case Insert:
-			prefix = "+ "
-		case Delete:
-			prefix = "- "
-		}
-		for _, line := range splitKeep(c.Text, '\n') {
-			b.WriteString(prefix)
-			b.WriteString(strings.TrimSuffix(line, "\n"))
-			b.WriteByte('\n')
-		}
-	}
-	return b.String()
-}

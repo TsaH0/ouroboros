@@ -17,7 +17,7 @@ import (
 )
 
 // DialTunnel opens a raw TCP connection to addr for a pass-through CONNECT
-// tunnel or a raw send, honouring the configured upstream proxy.
+// tunnel, honouring the configured upstream proxy.
 func (p *Proxy) DialTunnel(ctx context.Context, addr string) (net.Conn, error) {
 	o := p.opts.Load()
 	if o == nil || o.upstream == nil {

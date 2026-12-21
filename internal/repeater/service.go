@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"sync/atomic"
@@ -45,7 +44,6 @@ type HTTPService struct {
 	scope        scope.Service
 	maxRespBytes int64
 	upstream     atomic.Pointer[ProxyFunc]
-	dialer       atomic.Pointer[DialFunc]
 	recorder     atomic.Pointer[Recorder]
 	sessions     atomic.Pointer[session.Handler]
 }
@@ -80,24 +78,8 @@ func (s *HTTPService) newTransport(h2 bool) *http.Transport {
 // ProxyFunc selects the proxy for a request, as http.Transport.Proxy does.
 type ProxyFunc func(*http.Request) (*url.URL, error)
 
-// SetUpstreamProxy routes every send through the proxy f selects. dial opens
-// the raw connections of SendRaw the same way; nil dials directly.
-func (s *HTTPService) SetUpstreamProxy(f ProxyFunc, dial DialFunc) {
-	s.upstream.Store(&f)
-	if dial != nil {
-		s.dialer.Store(&dial)
-	}
-}
-
-// DialFunc opens a TCP connection to addr.
-type DialFunc func(ctx context.Context, addr string) (net.Conn, error)
-
-func (s *HTTPService) dial(ctx context.Context, addr string) (net.Conn, error) {
-	if d := s.dialer.Load(); d != nil {
-		return (*d)(ctx, addr)
-	}
-	return (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, "tcp", addr)
-}
+// SetUpstreamProxy routes every send through the proxy f selects.
+func (s *HTTPService) SetUpstreamProxy(f ProxyFunc) { s.upstream.Store(&f) }
 
 func (s *HTTPService) upstreamProxy(r *http.Request) (*url.URL, error) {
 	if f := s.upstream.Load(); f != nil {

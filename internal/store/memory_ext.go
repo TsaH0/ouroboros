@@ -166,15 +166,6 @@ func (s *MemoryStore) UpdateFinding(_ context.Context, id string, status model.F
 	return fmt.Errorf("finding %s not found", id)
 }
 
-func (s *MemoryStore) ClearFindings(_ context.Context) error {
-	e := s.ext()
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.findings = nil
-	e.byKey = make(map[string]*model.Finding)
-	return nil
-}
-
 // Compile-time interface checks.
 var (
 	_ Store = (*MemoryStore)(nil)

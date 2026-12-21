@@ -9,21 +9,9 @@ type FlowStarted struct {
 	Flow *model.Flow
 }
 
-// RequestReceived is emitted when the proxy receives the request headers/body.
-type RequestReceived struct {
-	FlowID string
-	Req    *model.Message
-}
-
 // InterceptionRequired is emitted when a flow matches intercept rules and is paused.
 type InterceptionRequired struct {
 	FlowID string
-}
-
-// ResponseReceived is emitted when the proxy receives the upstream response.
-type ResponseReceived struct {
-	FlowID string
-	Resp   *model.Message
 }
 
 // FlowCompleted is emitted when a flow finishes (success, drop, or error).
@@ -99,6 +87,3 @@ type WSFrame struct {
 type FindingRaised struct {
 	Finding *model.Finding
 }
-
-// SitemapChanged is emitted (coalesced) when the passive sitemap gains nodes.
-type SitemapChanged struct{}

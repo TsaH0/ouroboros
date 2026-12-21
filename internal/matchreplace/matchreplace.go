@@ -29,9 +29,6 @@ const (
 	ResponseBody   Part = "response_body"
 )
 
-// Parts lists every part in display order.
-var Parts = []Part{RequestHeader, RequestBody, RequestURL, ResponseHeader, ResponseBody}
-
 // Rule is one rewrite. For header parts the rule sees each header as one
 // "Name: value" line, like Burp: an empty Match with a Replace adds a header
 // line, and a line rewritten to empty is removed.

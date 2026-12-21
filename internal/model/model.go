@@ -39,12 +39,8 @@ const (
 type Source string
 
 const (
-	SourceProxy     Source = "proxy"
-	SourceRepeater  Source = "repeater"
-	SourceIntruder  Source = "intruder"
-	SourceScanner   Source = "scanner"
-	SourceExtension Source = "extension"
-	SourceRecon     Source = "recon"
+	SourceProxy    Source = "proxy"
+	SourceRepeater Source = "repeater"
 )
 
 // Protocol is the client-facing application protocol of a flow.
@@ -82,7 +78,6 @@ type Message struct {
 // Flow represents a single intercepted HTTP flow (request + response pair).
 type Flow struct {
 	ID           string        `json:"id"`
-	ProjectID    string        `json:"project_id"`
 	StartTime    time.Time     `json:"start_time"`
 	Duration     time.Duration `json:"duration"`
 	ClientAddr   string        `json:"client_addr"`

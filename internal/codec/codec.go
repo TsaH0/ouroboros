@@ -6,7 +6,6 @@ package codec
 import (
 	"bytes"
 	"compress/gzip"
-	"crypto/hmac"
 	"crypto/md5"
 	"crypto/sha1"
 	"crypto/sha256"
@@ -246,26 +245,6 @@ func Chain(input []byte, names ...string) ([]Step, error) {
 		cur = out
 	}
 	return steps, nil
-}
-
-// HMAC computes a hex HMAC with the given hash (sha1, sha256, sha512).
-func HMAC(alg string, key, msg []byte) (string, error) {
-	var m interface {
-		Write([]byte) (int, error)
-		Sum([]byte) []byte
-	}
-	switch alg {
-	case "sha1":
-		m = hmac.New(sha1.New, key)
-	case "sha256":
-		m = hmac.New(sha256.New, key)
-	case "sha512":
-		m = hmac.New(sha512.New, key)
-	default:
-		return "", fmt.Errorf("unsupported HMAC hash %q", alg)
-	}
-	m.Write(msg)
-	return hex.EncodeToString(m.Sum(nil)), nil
 }
 
 // IsPrintable reports whether b is valid UTF-8 without control characters

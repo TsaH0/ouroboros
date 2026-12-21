@@ -232,7 +232,7 @@ func TestResaveKeepsBodiesAndSingleFTSRow(t *testing.T) {
 	if string(got.Response.Body) != `{"token":"abc123secret"}` {
 		t.Fatalf("body lost: %q", got.Response.Body)
 	}
-	if err := sq.DeleteFlow(ctx, f.ID); err != nil {
+	if err := sq.ClearFlows(ctx); err != nil {
 		t.Fatal(err)
 	}
 	_ = sq.db.QueryRow(`SELECT count(*) FROM flows_fts WHERE flows_fts MATCH '"abc123"'`).Scan(&n)

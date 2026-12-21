@@ -17,14 +17,13 @@ type Store interface {
 	// GetFlow loads a flow with headers, bodies and raw wire bytes.
 	GetFlow(ctx context.Context, id string) (*model.Flow, error)
 	// ListFlows loads every flow with bodies, oldest first. It is meant for
-	// exports; interactive views use ListRecentFlows or QueryFlows.
+	// tests and exports; interactive views use ListRecentFlows or QueryFlows.
 	ListFlows(ctx context.Context) ([]*model.Flow, error)
 	// ListRecentFlows returns the newest limit flows, oldest first, as
 	// metadata-only Partial flows (no headers or bodies).
 	ListRecentFlows(ctx context.Context, limit int) ([]*model.Flow, error)
 	// QueryFlows returns one keyset-paginated page of flow summaries.
 	QueryFlows(ctx context.Context, q FlowQuery) (*FlowPage, error)
-	DeleteFlow(ctx context.Context, id string) error
 	// ClearFlows deletes every flow, its bodies, analyses and WebSocket
 	// frames. Findings are kept: they are the engagement's issue list.
 	ClearFlows(ctx context.Context) error
@@ -42,7 +41,6 @@ type Store interface {
 	SaveFinding(ctx context.Context, f *model.Finding) (bool, error)
 	ListFindings(ctx context.Context, filter FindingFilter) ([]*model.Finding, error)
 	UpdateFinding(ctx context.Context, id string, status model.FindingStatus, notes string) error
-	ClearFindings(ctx context.Context) error
 
 	// --- Scope rules ---
 	LoadScopeRules(ctx context.Context) ([]scope.Rule, error)
@@ -59,12 +57,6 @@ type Store interface {
 	SaveRecon(ctx context.Context, s *recon.ReconSummary) error
 	ListRecon(ctx context.Context) ([]*recon.ReconSummary, error)
 	GetRecon(ctx context.Context, target string) (*recon.ReconSummary, error)
-
-	// --- Technologies ---
-	SaveTechnology(ctx context.Context, runID string, t recon.Technology) error
-
-	// --- Vulnerabilities ---
-	SaveVulnerability(ctx context.Context, runID string, v recon.Vulnerability) error
 
 	// --- Analyses ---
 	SaveAnalysis(ctx context.Context, a *model.Analysis) error

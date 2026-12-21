@@ -192,8 +192,8 @@ func (m *Manager) DeletePreset(ctx context.Context, id string) error {
 	return m.rebuild()
 }
 
-// ActivatePreset switches the active preset and reloads its rules for display.
-// This is a display-only change — flow DB records are NOT modified.
+// ActivatePreset switches the active preset: from now on only its rules decide
+// what is in scope. Stored flows keep the scope status they were recorded with.
 // Pass an empty id to return to global (all-rules) mode.
 func (m *Manager) ActivatePreset(ctx context.Context, id string) error {
 	return m.loadRules(ctx, id)

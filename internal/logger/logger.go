@@ -1,6 +1,6 @@
 // Package logger keeps a bounded, real-time log of every HTTP exchange made
-// by any tool (proxy, Repeater, scanner, extensions, recon) — not just
-// browser traffic — for the Logger workspace.
+// through Ouroboros, by the browser and by the Repeater, for the Logger
+// workspace.
 package logger
 
 import (
