@@ -1,148 +1,169 @@
 # 12. Glossary and cheat sheet
 
-## The 30-second pitch
+## Easy
 
-> Ouroboros is a terminal-first intercepting proxy for web security
-> testing, written in Go. It decrypts HTTPS with its own certificate
-> authority, but only for hosts in an authorised scope; lets you pause,
-> edit and replay live requests; and stores everything in a local SQLite
-> database in WAL mode. Scope is a copy-on-write matcher shared lock-free
-> with the proxy's goroutines. AI triage is deliberately outside the UI:
-> a built-in MCP server gives any LLM agent read-only, credential-redacted
-> tools over the same database, so nothing in the proxy ever waits on a
-> model.
+### The 30-second pitch
 
-## The 2-minute walkthrough (draw this)
+> Ouroboros is an intercepting proxy for web security testing that runs in the
+> terminal, written in Go. It sits between a browser and the web, opens HTTPS
+> with its own certificate authority, and records everything in a local SQLite
+> file. You can pause, edit and replay requests. The scope decides what gets
+> decrypted at all. AI agents can query the recorded traffic through a separate
+> read-only server, so no model ever sits in the path of a request.
+
+## Medium
+
+### The two-minute walkthrough (draw this)
 
 ```text
- browser ──► :8080  net/http Server (goroutine per connection)
-                │
-                ├─ GET http://...  → handleHTTP ─┐
-                └─ CONNECT host:443               │
-                     ├─ out of scope / no CA → blind tunnel (io.Copy ×2)
-                     └─ in scope → Hijack → TLS server (leaf signed for SNI by our CA)
-                                    → loop: http.ReadRequest ─┐
-                                                              ▼
-                     intercept? ── yes → chan(1) in sync.Map, select{decision, 5 min}
-                                                              ▼
-                     http.Transport.RoundTrip (upstream TLS verified normally)
-                                                              ▼
-                     store.SaveFlow (SQLite WAL, 1 conn)  +  program.Send(FlowCompleted)
-                                                              ▼
- Bubble Tea event loop (one goroutine): Update → workspace panes → View
-     History · Intercept queue · Scope · Recon · floating Detail/Repeater
+browser ──► 127.0.0.1:8080   net/http server, one goroutine per connection
+              │
+              ├─ GET http://…  ─────────────────────────────┐
+              └─ CONNECT host:443                           │
+                   ├─ not in scope → tunnel, copy bytes     │
+                   └─ in scope → TLS with our certificate   │
+                        ├─ HTTP/1.1 loop ───────────────────┤
+                        └─ HTTP/2 streams ──────────────────┤
+                                                            ▼
+exchange():  capture → hooks → pause? → upstream → hooks → pause? → record → reply
+                                                            │
+                           SQLite (WAL) ◄── save ───────────┤
+                                                            └──► event bus
+                                                                   ├─ UI
+                                                                   ├─ scanner
+                                                                   └─ logger, site map
 
- scope.Manager: rules ─compile─► immutable Matcher ─atomic.Pointer─► proxy reads lock-free
- recon.Engine:  phase 1 (subfinder, gau, waybackurls, whatweb) ∥  → phase 2 (searchsploit)
- MCP server:    agent ⇄ stdio JSON-RPC ⇄ ouroboros mcp → query_only SQL → same DB file
-                 13 read-only tools · 11 resources · 3 prompts · credentials redacted
- Advisor skill: agent → query.sh → sqlite3 (read) → same DB file   (legacy)
+AI agent ◄── stdio ──► ouroboros mcp ── query-only ──► the same SQLite file
 ```
 
-## Numbers to remember
+Say these four sentences while drawing:
+
+1. "All protocols end up in one function, `exchange`."
+2. "What I store is limited to 10 MiB. What I deliver is not."
+3. "The proxy publishes events and never waits for the UI."
+4. "The agent reads the database from another process."
+
+## In depth
+
+### Numbers to remember
 
 | What | Number |
 |---|---|
-| Code | ≈ 16,300 lines Go (≈ 12,450 non-test), 20 packages |
-| Tests | 135 test functions, 13 packages, all pass with `-race` |
-| MCP server | 13 tools, 11 resources, 3 prompts; 20 test functions |
-| MCP bounds | 50 / 500 rows, 16 KiB / 1 MiB body, 5,000 flows scanned, 4 read connections |
-| History | 32 commits, 2026-08-06 → 2026-08-21; renamed from Sentinel 2026-08-07 |
-| Listener | `:8080` (all interfaces) |
-| Intercept timeout | 5 min → dropped |
-| TLS handshake / idle read | 10 s / 30 s |
-| CA / leaf | ECDSA P-256; 10 years / 1 year; `MaxPathLen 0` |
-| Upstream pool | 100 idle, 10 per host, 90 s idle |
-| Repeater timeout | 30 s |
-| Recon timeouts | 60 s discovery, 30 s enrichment, 120 s default |
-| Recon progress buffer | 32, non-blocking sends (a full buffer used to hang the 4th run) |
-| Body preview | 4 KB, binary → hex dump |
-| Floating overlay | 84 % × 86 % of the screen |
-| SQLite | WAL, `busy_timeout` 10 s, `synchronous=NORMAL`, 1 connection, 2 migrations |
-| Endpoint scores | Admin 100, Auth 90, GraphQL 80, Upload 75, Swagger 70, Debug 65, Config 60, API 50 |
+| Code | about 24,000 lines, plus 10,000 lines of tests |
+| Tests | 355 test functions in 29 of 34 packages |
+| Commits | 48, from 2026-08-06 to 2026-12-21 |
+| Listener | `127.0.0.1:8080` |
+| Kept per body, per WebSocket message | 10 MiB, 1 MiB |
+| Pause before dropping | 5 minutes |
+| TLS handshake, idle connection, upstream headers | 10 s, 30 s, 2 min |
+| CA, leaf certificate | ECDSA P-256; 10 years, 1 year |
+| Certificate cache | 512, renewed 24 h before expiry |
+| Upstream connections | 100 idle, 10 per host, closed after 90 s |
+| Repeater | 30 s, 10 MiB, 10 redirects |
+| Scanner | 10 checks, 2 workers, queue of 4,096 |
+| History, memory store, Logger | 5,000, 10,000 and 10,000 flows |
+| Preview, viewer, unpacked for display | 8 KiB, 256 KiB, 1 MiB |
+| SQLite | WAL, 1 connection, 3 migrations |
+| Recon | 5 tools; 60 s and 30 s; cache of 64 targets for 15 min |
+| Extensions | 5 million steps, 2 s per call |
+| MCP server | 15 tools, 11 resources, 3 prompts |
+| MCP limits | 50 rows (max. 500), 16 KiB of body (max. 1 MiB), 5,000 flows scanned |
 
-## Glossary
+### Glossary: the web
 
 | Term | Meaning |
 |---|---|
-| **Forward proxy** | A server clients send requests *through*, configured in the client |
-| **Intercepting proxy** | A forward proxy that records and can modify traffic (Burp, ZAP, Caido, mitmproxy) |
-| **Absolute-form** | `GET http://host/path` request line used when talking to a proxy |
-| **CONNECT** | Method asking the proxy for a raw TCP tunnel to `host:port` |
-| **Hop-by-hop header** | Connection-specific header a proxy must not forward |
-| **Hijack** | Taking the raw TCP connection from `net/http` |
-| **MITM** | Man-in-the-middle: terminating TLS with your own cert and re-encrypting |
-| **CA** | Certificate authority; signs certificates clients trust |
-| **Leaf certificate** | End-entity cert for one host, signed by a CA |
-| **SNI** | Hostname the client sends in the TLS ClientHello |
-| **SAN** | Subject Alternative Name: where hostnames/IPs go in a cert |
-| **ALPN** | TLS extension choosing `h2` or `http/1.1` |
-| **Certificate pinning** | A client accepting only specific keys, defeating MITM |
-| **Flow** | One captured request + response with metadata |
-| **Intercept** | Pausing a request for a human to forward, edit or drop |
-| **Repeater** | Re-sending a captured request with edits |
-| **Scope** | The set of targets you are authorised to test |
-| **Preset** | A named group of scope rules |
-| **Tri-state scope** | in scope / out of scope / unknown (unknown ≠ allowed) |
-| **RE2** | Go's regex engine: linear time, no backtracking |
-| **Copy-on-write / RCU** | Readers use an immutable snapshot; writers publish a new one atomically |
-| **`atomic.Pointer`** | Lock-free load/store of a pointer with happens-before guarantees |
-| **`sync.Map`** | Concurrent map optimised for disjoint keys written once |
-| **Data race** | Unsynchronised concurrent access with at least one write |
-| **Elm architecture** | Model + Update(msg) + View; Bubble Tea's design |
-| **Cmd / Msg** | Bubble Tea: async work and the message it produces |
-| **Confinement** | State owned by one goroutine; others communicate by messages |
-| **WAL** | SQLite write-ahead log: concurrent readers with one writer |
-| **ULID** | 128-bit, time-sortable, base-32 ID |
-| **Upsert** | Insert or update by key (`INSERT OR REPLACE`) |
-| **Recon** | Reconnaissance: discovering hosts, URLs, technologies |
-| **Provider** | One recon tool behind the `ReconProvider` interface |
-| **Argument injection** | User input starting with `-` parsed as a CLI option |
-| **Prompt injection** | Instructions hidden in data that steer an LLM agent |
-| **Agent skill** | Instructions + scripts an AI agent loads to use a tool |
-| **MCP** | Model Context Protocol: JSON-RPC standard for LLM apps to use tools, resources and prompts from a server |
-| **Tool / Resource / Prompt** | MCP primitives controlled by the model / the application / the user |
-| **stdio transport** | Client runs the server as a child process; newline-delimited JSON on stdin/stdout |
-| **Structured content** | Typed JSON tool output, described by the tool's output schema |
-| **Tool annotations** | Hints like `readOnlyHint`; advisory, never a security boundary |
-| **`query_only`** | SQLite pragma that rejects all writes on a connection |
-| **`LIKE` escaping** | Treating `%` and `_` in user input as literals (`ESCAPE '\'`) |
-| **IDOR** | Insecure direct object reference: reading another user's object by changing its ID |
+| **Forward proxy** | A server that clients send their requests through |
+| **Intercepting proxy** | A forward proxy that records traffic and can change it |
+| **Absolute-form** | A request line with the whole URL, used toward a proxy |
+| **CONNECT** | The method that asks a proxy for a tunnel |
+| **Hop-by-hop header** | A header meant for one connection, which a proxy must remove |
+| **Chunked** | Sending a body in pieces, without knowing its length beforehand |
+| **Trailer** | A header sent after the body |
+| **Server-sent events** | A response that stays open and delivers messages |
+| **Flow** | One recorded request with its response |
 
-## Files to be able to point at
+### Glossary: TLS
+
+| Term | Meaning |
+|---|---|
+| **MITM** | "Man in the middle": ending an encrypted connection and starting a new one |
+| **CA** | Certificate authority: signs certificates that clients trust |
+| **Leaf certificate** | The certificate of a single host |
+| **SNI** | The host name a client asks for in the handshake |
+| **SAN** | The field in a certificate that holds the host name |
+| **ALPN** | How both sides agree on HTTP/1.1 or HTTP/2 |
+| **Certificate pinning** | An app accepts only certain keys |
+
+### Glossary: Go and concurrency
+
+| Term | Meaning |
+|---|---|
+| **Hijack** | Taking the raw connection from the HTTP server |
+| **Half-close** | "I'm done sending, but I'm still listening" |
+| **`io.MultiReader`** | Several sources read as one, back to back |
+| **Data race** | Two goroutines use the same memory at once, and at least one writes |
+| **Check-then-act** | Something changes between the check and the action |
+| **Confinement** | Only one goroutine may touch certain data |
+| **Copy-on-write** | Publish a changed copy instead of changing the original |
+| **`atomic.Pointer`** | A pointer that can be replaced safely while others read it |
+| **LRU cache** | When full, it drops what was not used for the longest time |
+| **Elm architecture** | State, `Update` and `View`; the design of Bubble Tea |
+
+### Glossary: storage
+
+| Term | Meaning |
+|---|---|
+| **WAL** | Write-ahead log: reading and writing at the same time |
+| **Upsert** | Insert, or update if the row already exists |
+| **Migration** | A numbered change to the database schema |
+| **FTS5, trigram** | SQLite's text index, built on sequences of three characters |
+| **Keyset paging** | "Continue after this ID" instead of "skip 5,000 rows" |
+| **ULID** | An ID that sorts by creation time |
+| **`query_only`** | A SQLite setting that rejects every write |
+
+### Glossary: security
+
+| Term | Meaning |
+|---|---|
+| **Scope** | The hosts you are allowed to test |
+| **Fail closed** | When something is broken, forbid instead of allow |
+| **Passive scan** | Checking recorded traffic without sending anything |
+| **IDOR** | Reading someone else's data by changing an ID |
+| **SSRF** | Making a server send a request for you |
+| **Argument injection** | Input that a program mistakes for an option |
+| **Prompt injection** | Instructions for an AI, hidden in data |
+| **MCP** | A standard way to give AI applications tools and data |
+| **Redaction** | Replacing secrets before showing data |
+
+### Where to find it in the code
 
 | Topic | File |
 |---|---|
-| Wiring | `cmd/ouroboros/main.go` |
-| Plain HTTP, CONNECT, tunnels, intercept wait | `internal/proxy/proxy.go` |
-| MITM loop, framing, handshake errors | `internal/proxy/mitm.go` |
-| CA generation, legacy migration | `internal/proxy/ca.go` |
-| Leaf signing, cert cache | `internal/proxy/signer.go` |
-| Intercept rules | `internal/intercept/service.go` |
-| Scope compile + match | `internal/scope/matcher.go` |
-| Scope manager, presets, atomic swap | `internal/scope/manager.go` |
-| Store interface | `internal/store/store.go` |
-| SQLite, schema, migrations | `internal/store/sqlite.go` |
-| Repeater | `internal/repeater/service.go` |
-| Recon engine, normalisation | `internal/recon/{engine,normalize}.go` |
-| UI root, key routing | `internal/tui/app.go` |
-| Safe body rendering | `internal/tui/detail.go` |
-| Pane tree | `internal/workspace/{layout,manager}.go` |
-| Skill installer | `internal/skill/installer.go` |
-| MCP subcommand | `cmd/ouroboros/mcp.go` |
-| MCP tools, triage, redaction | `internal/mcpserver/{server,triage,inspect}.go` |
-| MCP DB handle, SQL safety | `internal/mcpserver/db.go` |
-| Agent queries (legacy) | `skills/ouroboros-advisor/scripts/query.sh` |
+| Start-up | `cmd/ouroboros/main.go`, `internal/engine/engine.go` |
+| Request pipeline | `internal/proxy/exchange.go` |
+| CONNECT, tunnels, waiting | `internal/proxy/proxy.go` |
+| Inside TLS, HTTP/2 | `internal/proxy/mitm.go` |
+| CA and certificates | `internal/proxy/ca.go`, `signer.go` |
+| WebSockets | `internal/proxy/websocket.go` |
+| Scope | `internal/scope/matcher.go`, `manager.go` |
+| Database | `internal/store/sqlite.go`, `sqlite_flows.go` |
+| Filter language | `internal/query/` |
+| Events | `internal/bus/bus.go`, `internal/tui/bridge.go` |
+| UI root and keys | `internal/tui/app.go`, `app_keys.go` |
+| Safe display | `internal/tui/httpfmt.go` |
+| Scanner | `internal/audit/audit.go`, `checks.go` |
+| MCP server | `internal/mcpserver/` |
 
-## A study plan (one week)
+### A study plan for one week
 
-| Day | Do |
+| Day | What to do |
 |---|---|
-| 1 | Every ELI10 + chapter 1 fully. Read `main.go`. Say the 30-second pitch out loud 5 times. |
-| 2 | Chapters 2–3. Draw CONNECT → hijack → TLS → loop from memory. Run `curl -x http://127.0.0.1:8080 https://example.com --cacert ca.pem -v` and read every line. |
-| 3 | Chapters 4–5. Explain the intercept channel and the scope matcher on a whiteboard. |
-| 4 | Chapters 6–7. Open the database with `sqlite3` and run three `query.sh` commands. |
-| 5 | Chapters 8–9. Draw the goroutine/ownership table from memory. |
-| 6 | Chapter 10. Tell 4 war stories and 2 of the bugs found while writing the guide out loud, 2 minutes each. |
-| 7 | Chapter 11. Answer every question out loud; mark weak ones; reread their chapters. |
-| 7+ | Chapter 13. Run `claude mcp add ouroboros -- ouroboros mcp`, ask the agent to triage a capture, and explain each tool call it makes. |
+| 1 | Read every **Easy** section and all of chapter 1. Say the 30-second pitch aloud five times. |
+| 2 | Chapters 2 and 3. Run `curl -v -x http://127.0.0.1:8080 --cacert ~/.config/ouroboros/ca.pem https://example.com` and explain every line. |
+| 3 | Chapters 4 and 5. Explain the pause and the scope check at a whiteboard. |
+| 4 | Chapters 6 and 7. Open the database with `sqlite3 -readonly` and look at the tables. |
+| 5 | Chapters 8 and 9. Draw the table of goroutines from memory. |
+| 6 | Chapter 10. Tell four stories aloud, two minutes each. |
+| 7 | Chapters 11 and 13. Answer every question aloud and mark the weak ones. |
+| After that | The exercises in chapter 14. |

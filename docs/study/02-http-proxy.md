@@ -1,193 +1,237 @@
 # 2. Forward proxying: HTTP and CONNECT
 
-## ELI10
+## Easy
 
-A proxy is a helper who runs errands for you. For an ordinary letter
-(plain HTTP), you hand the helper the whole letter with the full address
-on it, the helper reads it, delivers it, and brings back the answer.
+A proxy is a helper who runs errands for you. With an ordinary letter (plain
+HTTP), you hand over the whole letter. The helper can read it, delivers it,
+and brings back the answer.
 
-For a locked box (HTTPS), you say: "please open a phone line to the bank."
-The helper dials the bank, says "line connected", and from then on just
-holds the two phones together. Normally the helper cannot understand
-anything said on the line, because it is in a secret language.
+With a locked box (HTTPS), you say: "please open a phone line to the bank."
+The helper dials, says "connected", and holds the two phones together. The
+conversation is in a secret language the helper doesn't understand.
 
-Ouroboros can do both. For locked boxes on your "allowed" list it does
-something cleverer (chapter 3); for the rest, it only holds the phones.
+Ouroboros does both. For hosts on your "allowed" list it does something
+cleverer with the phone call (chapter 3). For all others it only holds the
+phones.
 
-## ELI-Fresher
+## Medium
 
 ### How a browser talks to a proxy
 
-When a browser is configured to use a proxy, it changes how it sends
-requests:
+**Plain HTTP.** The browser puts the whole URL in the request line instead of
+only the path. This is called *absolute-form*:
 
-- **Plain HTTP:** it sends the request to the proxy with the **absolute
-  URL** in the request line, instead of just the path:
+```text
+GET http://example.com/page?x=1 HTTP/1.1
+Host: example.com
+```
 
-  ```text
-  GET http://example.com/page?x=1 HTTP/1.1      ← "absolute-form"
-  Host: example.com
-  Proxy-Connection: keep-alive
-  ```
+The proxy builds its own request to `example.com` and passes the answer back.
 
-  The proxy must build its own request to `example.com` and forward it.
-- **HTTPS:** the browser must not reveal anything in clear text, so it
-  asks the proxy for a raw TCP tunnel with the `CONNECT` method:
+**HTTPS.** The browser must not reveal the content, so it asks for a tunnel:
 
-  ```text
-  CONNECT example.com:443 HTTP/1.1               ← "authority-form"
-  Host: example.com:443
-  ```
+```text
+CONNECT example.com:443 HTTP/1.1
+Host: example.com:443
+```
 
-  The proxy dials `example.com:443`, replies
-  `HTTP/1.1 200 Connection Established`, and from then on copies bytes in
-  both directions. The browser does its TLS handshake *through* the tunnel.
+The proxy answers `HTTP/1.1 200 Connection Established`. From then on, the
+browser speaks TLS through the connection.
 
 ### Hop-by-hop headers
 
 Some headers describe **one connection**, not the message: `Connection`,
-`Keep-Alive`, `Proxy-Connection`, `Proxy-Authorization`,
-`Proxy-Authenticate`, `Transfer-Encoding`, `TE`, `Trailer`, `Upgrade`
-(RFC 9110 §7.6.1). A proxy must strip them before forwarding, because the
-next hop is a different connection. Ouroboros keeps this list in
-`hopHeaders` and deletes them in both directions (`removeHopHeaders`).
+`Keep-Alive`, `Transfer-Encoding`, `TE`, `Trailer`, `Upgrade` and the
+`Proxy-*` headers. The next hop is a different connection, so a proxy must
+remove them (RFC 9110 §7.6.1). The same goes for any header *named in*
+`Connection`: with `Connection: X-Foo`, `X-Foo` goes too. See
+`removeHopHeaders`.
 
-### Where Ouroboros's proxy lives
+### One pipeline for every request
 
-`proxy.Proxy` implements `http.Handler`, so the standard library's
-`http.Server` does the hard parts: accepting connections, parsing
-requests, keep-alive on the client side, one goroutine per connection.
+Requests arrive in different ways: plain HTTP, HTTP/1.1 inside TLS, or HTTP/2
+inside TLS. All of them run through one function, `exchange()` in
+`internal/proxy/exchange.go`:
 
-```go
-func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-    if r.Method == http.MethodConnect { p.handleConnect(w, r); return }
-    p.handleHTTP(w, r)
-}
+```text
+read the body (keep ≤ 10 MiB) → request hooks → pause?
+  → send upstream
+  → response hooks → pause? → record → answer the client
 ```
 
-### Plain HTTP (`handleHTTP`)
+What differs per transport is hidden behind two small types:
 
-1. Read the whole request body (`io.ReadAll`).
-2. Build a `model.Flow` (new ULID, `state = pending`, scope status from the
-   scope manager) and send `FlowStarted`.
-3. If the intercept service says so, pause (chapter 4).
-4. Build the upstream request. If the URL is not absolute (a client that
-   talks to the proxy as if it were the server), rebuild it from `Host`.
-5. Copy headers, strip hop-by-hop headers, set the body.
-6. `RoundTrip` it through a shared `http.Transport` (connection pooling
-   upstream: 100 idle connections, 10 per host).
-7. Read the whole response, mark `completed`, save and send
-   `FlowCompleted` (`finalizeFlow`), then write the response to the client.
+- `inbound` describes the request: scheme, host, protocol, and the exact bytes
+  of the request head where they are known.
+- `sink` writes the answer. `writerSink` uses an `http.ResponseWriter` (plain
+  HTTP and HTTP/2). `h1Sink` writes HTTP/1.1 to a raw connection.
 
-Every failure path does the same three things: set `flow.Error`, set
-`state = failed`, call `finalizeFlow`, and answer the client with a
-sensible status (`502 Bad Gateway` for upstream failures). So a failed
-request still appears in History, with the reason.
+Earlier versions had one copy of this logic for HTTP and another for HTTPS.
+The copies drifted apart, and a fix in one did not reach the other (chapter
+10, bug 3). That is the reason for a single pipeline.
 
-### HTTPS that is *not* opened (blind tunnel)
+If anything fails, the flow is saved with its error, and the client gets a
+fitting status:
 
-If no CA is loaded, or the host is **not in scope**, `handleConnect`
-creates a plain tunnel:
+| What happened | Client gets |
+|---|---|
+| Upstream unreachable or invalid | 502 |
+| You dropped the request | 403 |
+| You dropped the response | 502 |
+| A paused request timed out | 504 |
+| An edited request would leave the scope | 403 |
+| The proxy was asked to proxy to itself | 508 |
+
+### The blind tunnel
+
+If the host is not in scope, is on the pass-through list, or there is no CA,
+`handleConnect` only copies bytes:
 
 ```go
-destConn, _ := net.DialTimeout("tcp", host, 10*time.Second)
-clientConn, _, _ := w.(http.Hijacker).Hijack()
-clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
-go io.Copy(destConn, clientConn)   // two copies, one per direction
-go io.Copy(clientConn, destConn)
-wg.Wait()                           // until either side closes
+go func() { io.Copy(destConn, clientConn); closeWriteOrClose(destConn) }()
+go func() { io.Copy(clientConn, destConn); closeWriteOrClose(clientConn) }()
 ```
 
-History then shows **one** flow per tunnel: the host and the duration,
-no request, no response. That is by design: out-of-scope traffic is not
-decrypted.
+When one side has finished sending, `closeWriteOrClose` closes only that
+direction (a *half-close*). Without it, both sides could wait for each other
+forever, leaking two goroutines and two sockets per tunnel.
 
-## ELI-Professional
+History shows one row per tunnel, with the host and duration but no content.
+
+## In depth
 
 ### Hijacking
 
-`http.Hijacker.Hijack()` hands you the raw `net.Conn` and a
-`*bufio.ReadWriter`, and tells the HTTP server to forget the connection.
-Two subtleties the code handles:
+`Hijack()` takes the raw TCP connection away from `net/http`. Two things to
+remember:
 
-1. **Bytes already buffered.** The server may have read past the end of
-   the CONNECT request into the client's TLS ClientHello. Those bytes sit
-   in the returned `bufio.Reader`, not on the socket. The MITM path wraps
-   the connection in `readBufferedConn` so the TLS server reads the
-   buffer first, then the socket (`mitm.go:20–32`). The blind tunnel path
-   discards the `bufio.ReadWriter` (`clientConn, _, err := ...Hijack()`),
-   which is fine in practice because browsers wait for the `200` before
-   sending the ClientHello; a client that pipelines would lose bytes.
-2. **You own the response now.** After hijacking you must write the
-   status line yourself; `w.WriteHeader` no longer works.
+1. **Some bytes may already be buffered.** The server may have read the start
+   of the TLS handshake along with the CONNECT request. Both paths handle
+   this: `readBufferedConn` reads the buffer first, and the blind tunnel sends
+   the buffered bytes on before it starts copying.
+2. **You now speak the protocol yourself**, including the status line. And
+   `Server.Shutdown` no longer waits for this connection.
 
-### Response framing (the MITM loop)
+### Keep a part, deliver everything
 
-Inside a MITM'd connection the proxy is acting as an HTTP/1.1 server by
-hand (`http.ReadRequest` / `resp.Write`), so it must frame responses
-itself. The upstream response may have come back chunked, or with no
-`Content-Length` at all (the server flushed early). Because the body was
-fully read, the proxy rewrites:
+Three helpers separate what is recorded from what is sent:
 
 ```go
-resp.Proto, resp.ProtoMajor, resp.ProtoMinor = "HTTP/1.1", 1, 1
-resp.TransferEncoding = nil
-resp.ContentLength = int64(len(respBody))
-resp.Header.Del("Transfer-Encoding")
-resp.Header.Set("Content-Length", strconv.FormatInt(resp.ContentLength, 10))
-resp.Body = io.NopCloser(bytes.NewReader(respBody))
-resp.Write(bw); bw.Flush()
+head, truncated, err := readBodyPrefix(body, limit) // reads at most limit+1 bytes
+captured(head, truncated, limit)                    // ≤ limit bytes, for the record
+forwardBody(head, truncated, body)                  // head plus the unread rest, for the wire
 ```
 
-`TestHTTPSMITMFramesBufferedResponse` (`internal/proxy/mitm_test.go`) has
-an upstream that flushes headers before writing the body (so there is no
-`Content-Length`) and asserts the client still receives the exact body
-through the MITM. This is the regression test for keep-alive framing: if
-the length were wrong, the browser would hang waiting for bytes or
-mis-parse the next response on the same connection.
+Reading one byte more than the limit shows whether there *is* more.
+`forwardBody` is an `io.MultiReader`: first the bytes already read, then the
+rest straight from the socket.
 
-### `DisableCompression: true`
+The first version of this limit used the shortened copy for both purposes. Uploads
+over 10 MiB reached the server cut off (chapter 10, round 3). The lesson: **a
+limit on what you observe must never become a limit on what you deliver.**
 
-Go's `Transport` normally adds `Accept-Encoding: gzip` itself and
-transparently decompresses. A proxy must not: it would change the request
-the user is studying, and the stored response would not match what the
-browser received. With compression disabled, whatever `Accept-Encoding`
-the browser sent is forwarded unchanged and the compressed body is stored
-as-is. The UI decompresses gzip only for **display** (`tui/detail.go`
-`renderBody`).
+A shortened capture is tagged on the flow, and the detail view says so.
 
-### Full buffering: the trade-off
+### Framing: telling the client where the body ends
 
-Both bodies are read with `io.ReadAll` before anything is forwarded.
+On a keep-alive connection, the client must know exactly where one response
+ends and the next begins. Inside TLS, Ouroboros is the HTTP/1.1 server and has
+to get this right itself:
 
-- **Pros:** trivially correct capture; the exact bytes are stored; the
-  intercept editor can show and change the whole body; response framing is
-  easy.
-- **Cons:** memory is O(body size), twice (proxy + stored copy); time to
-  first byte for the browser becomes time to *last* byte from the server;
-  **Server-Sent Events, long polling and streaming downloads break**; and
-  `Upgrade` is a hop-by-hop header that gets stripped, so **WebSockets do
-  not work** through the proxy.
+- Whole body in hand: send its exact `Content-Length`.
+- Body streamed and the server declared a length: keep that length.
+- Length unknown: send it in chunks. Chunked framing can also carry trailers.
+- `HEAD`, 204 and 304 responses have no body, whatever their headers declare.
 
-The fix is a tee: stream to the client while copying into a capped buffer
-for storage (`io.TeeReader` + `io.LimitReader`), and mark the stored body
-as truncated past the cap.
+If delivery fails halfway, `mustWrite` panics with `http.ErrAbortHandler`,
+which closes the connection. The client sees a broken transfer rather than a
+short body that looks complete.
+
+The reverse problem exists for uploads. If part of a request body was never
+read, its bytes would be parsed as the *next* request, so the connection is
+closed instead of reused. And an upload under 10 MiB that the client breaks off
+is not forwarded at all, because the proxy never saw all of it.
+
+### Live streams
+
+A body that never ends cannot be read completely first. `isLive` recognizes
+server-sent events, `multipart/x-mixed-replace`, gRPC and NDJSON by content
+type. `relayLive` passes each piece on immediately and records up to 10 MiB as
+it goes. Hooks see only the headers, and a live response is never paused.
+
+Two limits remain. Other responses under 10 MiB are still collected before
+they are sent on. And because the request is also read first, gRPC client and
+bidirectional streaming do not work.
 
 ### HTTP/2
 
-The upstream transport has `ForceAttemptHTTP2: false` and the MITM TLS
-config advertises only `http/1.1` in ALPN (`mitm.go:82`), so browsers
-speak HTTP/1.1 to the proxy and the proxy speaks HTTP/1.1 upstream. The
-comment above it still says it advertises `h2`; the code does not. (A
-small instance of comment drift worth mentioning if asked about code
-review.)
+`EnableHTTP2` is on by default. The proxy offers `h2` during the TLS handshake
+(ALPN), and a client that accepts is served by Go's own HTTP/2 server through a
+listener that hands out exactly one connection (`oneConnListener`). Each
+stream becomes one `exchange()`.
 
-### Things a reviewer would flag (and you should know)
+Upstream, `transportH2` is used only when the client itself chose HTTP/2.
+HTTP/1.1 clients get HTTP/1.1 upstream, so the server sees the same kind of
+client it would without the proxy.
 
-| Issue | Where | Consequence |
-|---|---|---|
-| Listens on `:8080`, i.e. all interfaces, though the README says `127.0.0.1:8080` | `main.go` flag default | Anyone on the LAN can use your proxy (an open proxy) and see your traffic in your History. `--proxy-addr 127.0.0.1:8080` fixes it today. |
-| Hop-by-hop list is static | `removeHopHeaders` | Headers *named in* the `Connection` header (`Connection: X-Foo`) should also be removed; they are not. The trailing `if h.Get("Upgrade") != ""` is dead code (it runs after `Upgrade` was deleted and does nothing). |
-| Edited `Content-Length` in plain-HTTP intercept | `handleHTTP` | Was a bug (502 on any body-length edit); fixed by building the request from `bytes.NewReader(reqBody)`. Chapter 10, bug 3. |
-| `flow.Host` keeps the port for CONNECT (`example.com:443`) | `handleConnect` | Scope matching uses `url.Hostname()` so it works, but anything that compares `Host` strings must strip the port. This caused a real bug (chapter 10, story 1). |
-| `p.scope.Evaluate` without a nil check | `proxy.go:277` | `proxy.New(..., nil scope, ...)` with a CA set would panic on the first CONNECT. `main` always passes a scope manager. |
+### WebSockets
+
+A WebSocket starts as an HTTP request with `Upgrade: websocket`.
+`relayWebSocket` performs the handshake upstream, then `copyFrame` passes each
+frame on unchanged in both directions and stores up to 1 MiB of its payload.
+
+- Client frames are masked with XOR, as the protocol requires. The stored copy
+  is unmasked; the forwarded bytes are untouched.
+- The `Sec-WebSocket-Extensions` header is removed from the handshake.
+  Otherwise the two sides could agree on compression, and the recorded
+  messages would be unreadable.
+
+### Changing as little as possible
+
+A tester needs to know that what they see is what was sent. So:
+
+- **Nothing is added.** Go would insert its own `User-Agent`; `upstreamHeaders`
+  prevents that. A `Host` header that differs from the URL is kept.
+- **`Accept-Encoding` is the one deliberate change.** It is reduced to gzip,
+  deflate and zstd, because a Brotli body could not be searched or scanned.
+- **`DisableCompression: true`** stops Go's transport from requesting gzip and
+  unpacking it behind our back.
+- **Compressed responses** are unpacked for hooks only. If no hook changes the
+  body, the original bytes are sent.
+- **The raw request head** is stored for HTTP/1.1 inside TLS. Plain HTTP is
+  parsed by `net/http` first, so its original header order and casing are not
+  available.
+
+### Reaching the server another way
+
+- **Upstream proxy.** All connections, including blind tunnels and the
+  Repeater, can go through an HTTP or SOCKS5 proxy. With SOCKS5 the host name
+  is sent unresolved, so DNS doesn't leak.
+- **Invisible mode.** Clients that are not configured for a proxy can be
+  redirected to it. A connection that starts with byte `0x16` is TLS and is
+  routed by its SNI name; anything else is HTTP and is routed by its `Host`
+  header. TLS connections in this mode are decrypted without a scope check.
+- **Self-protection.** A request for the proxy's own address would loop
+  forever. `dial` remembers the local address of each upstream connection, so
+  the proxy recognizes itself and answers 508.
+
+### Who can use the proxy
+
+An open proxy on a network relays, and records, anyone's traffic. The default
+address is therefore `127.0.0.1:8080`. With `--proxy-addr :8080` other devices
+can connect, and Ouroboros prints a warning.
+
+### Tests to know
+
+| Test | Protects |
+|---|---|
+| `TestHTTPProxyForwardsBodiesLargerThanCaptureLimit` | Full delivery of large bodies |
+| `TestHTTPSMITMFramesBufferedResponse` | Framing on a keep-alive connection |
+| `TestEventStreamReachesTheClientWhileOpen` | Live streams |
+| `TestRequestReachesUpstreamUnchanged` | No added or changed headers |
+| `TestMITMServesHTTP2` | HTTP/2 end to end |
+| `TestWebSocketRelayOverMITMRecordsFrames` | WebSocket relay and recording |
+| `TestIncompleteUploadIsNotForwarded` | Broken uploads |
+| `TestProxyDoesNotProxyToItself` | The loop guard |
+
+All are in `internal/proxy/`.

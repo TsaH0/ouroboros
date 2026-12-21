@@ -1,178 +1,174 @@
 # 4. Intercept: pausing a live request
 
-## ELI10
+## Easy
 
-Imagine a mail chute. Normally letters slide straight through. When you
-flip the **Intercept** switch (`I`), a little door closes in the chute:
-each letter stops and waits on a shelf (the **Intercept Queue**, `3`).
-You pick one, maybe rewrite part of it, then either let it go (`f`,
-forward) or put it in the bin (`d`, drop). If you forget about a letter
-for 5 minutes, it goes in the bin by itself so the sender isn't stuck
-forever.
+Imagine a mail chute. Normally letters slide straight through. When you flip
+the **Intercept** switch (`T`), a small door closes: each letter stops and waits
+on a shelf, the Intercept queue (`4`). You pick one, maybe rewrite part of it,
+then let it go (`f`, forward) or throw it away (`d`, drop). If you forget a
+letter for five minutes, it is thrown away, so the sender doesn't wait forever.
 
-## ELI-Fresher
+The same can be done with the answers on their way back.
+
+## Medium
 
 ### The idea
 
-Each request is handled by its own goroutine (one per connection, from
-`net/http`). To pause a request, that goroutine simply **waits on a
-channel**. The UI, on a different goroutine, decides what to do and
-**sends** the decision into that channel. The waiting goroutine wakes up
-and continues: forward the (possibly edited) request, or answer the client
-with an error.
-
-### Step by step
+Every request is handled by its own goroutine. To pause a request, that
+goroutine simply **waits on a channel**. The UI runs on another goroutine. When
+you decide, it **sends** your decision into the channel, and the request
+continues.
 
 ```text
-proxy goroutine (one per request)            UI goroutine (Bubble Tea)
-─────────────────────────────────            ─────────────────────────
-flow.State = intercepted
-store.SaveFlow(flow)
-program.Send(InterceptionRequired{id}) ───►  GetFlow(id) from store
-ch := make(chan InterceptResult, 1)          add to Intercept Queue, open pane
-interceptCh.Store(id, ch)                    user: enter → floating editor
-select {                                     user: e (edit), f (forward)
-  case r := <-ch:            ◄───────────    proxy.HandleInterceptCommand(...)
-  case <-time.After(5m): drop                  → ch <- {Action:"forward", Edited}
-}
-apply edits (method, URL, headers, body)
-forward upstream, record, reply
+request goroutine                              UI goroutine
+─────────────────                              ────────────
+state = intercepted, save the flow
+create a channel, store it under the flow ID
+publish InterceptionRequired{ID}   ────────►   load the flow, add it to the queue
+wait for one of:                               you press enter, edit, press f
+  a decision               ◄───────────────    HandleInterceptCommand(...)
+  the client leaving
+  the proxy closing
+  5 minutes passing
+apply the edits, send upstream
 ```
 
-### The decision type
+### What you can decide
 
 ```go
 type InterceptResult struct {
     Action string             // "forward" or "drop"
-    Edited *msg.EditedRequest // nil = forward unchanged
+    Edited *msg.EditedRequest // nil: forward unchanged
 }
 ```
 
-`EditedRequest` carries `Method`, `URL`, `Headers`, `Body`. Empty or nil
-fields mean "keep the original", so forwarding from the queue without
-opening the editor sends `Edited: nil` and nothing changes.
+`EditedRequest` has a method, URL, headers and body. A field you did not touch
+stays empty, and the original is used.
 
-### What decides *which* requests pause
+### Which messages pause
 
-`intercept.Service` has one method, `Evaluate(*Flow) bool`.
-`intercept.Matcher` walks an ordered list of rules (optional method,
-host regex, path regex); the **first matching rule decides**; no match
-means **do not intercept**. Today the UI uses only two configurations:
+`intercept.Matcher` goes through an ordered list of rules that can test the
+method, host, path and content type. The first matching rule decides. If none
+matches, the message is not paused.
 
-- off: `NewMatcher(nil)` (nothing matches → nothing pauses)
-- on (`I`): one rule `{Allow: true, Host: ".*"}` (everything pauses)
+The UI uses only two settings: pause nothing, or pause everything. The finer
+rules exist in the code and are tested, but no screen offers them yet.
 
-The rule engine supports finer rules ("only POSTs to `/api`"); the UI does
-not expose them yet.
+Responses have their own switch, under `:options`.
 
-## ELI-Professional
+### Flow states
 
-### Why a buffered channel of size 1
-
-`ch := make(chan InterceptResult, 1)`. The UI's send must **never block
-the UI goroutine**. With capacity 1, the first send always succeeds
-immediately even if the proxy goroutine has not reached its `select` yet,
-or has already timed out. If the UI used an unbuffered channel and the
-proxy goroutine had just timed out, the UI would freeze forever.
-
-Remaining hazard: a **second** send to the same channel before the proxy
-goroutine has drained the first would block the UI. The code avoids it by
-removing the flow from the queue immediately after a decision, so the
-user cannot act twice, and by deleting the map entry as soon as the
-proxy goroutine wakes up.
-
-### Why `sync.Map`
-
-The map from flow ID to channel is written by many proxy goroutines
-(`Store`, `Delete`) and read by the UI goroutine (`Load`,
-`IsInterceptPending`). The access pattern is "each key written once,
-read a few times, deleted": exactly what `sync.Map` is optimised for
-(disjoint keys, no global lock contention). A `map` + `sync.Mutex` would
-also be fine.
-
-### The 5-minute timeout
-
-A paused request holds a client connection, a goroutine, and the browser
-tab's patience. Without a deadline, closing the UI pane or forgetting a
-request would leak them forever. On timeout the flow is marked `dropped`,
-saved, and the client gets `504 Gateway Timeout` (plain HTTP); in the MITM
-loop the sub-request is skipped and the loop continues reading the next
-request on that connection.
-
-Note the wait does **not** watch `r.Context().Done()`: if the browser
-gives up (tab closed), the goroutine still waits the full 5 minutes.
-Adding `case <-r.Context().Done():` to the `select` would release it at
-once.
-
-### How edits are applied
-
-Plain HTTP (`proxy.go`): each non-empty field replaces the original on
-both the stored flow and the outgoing `*http.Request`; the body variable
-used for forwarding is swapped. MITM (`mitm.go`): same, plus if the
-edited URL contains a **different host**, the upstream target host is
-changed too. That means an edit can redirect an intercepted HTTPS request
-to another server. Interesting consequence: that new host was **not**
-re-checked against scope. If asked "what would you harden?", this is a
-good one.
-
-### The plain-HTTP `Content-Length` bug (fixed)
-
-The plain-HTTP path used to keep the **original** length:
-
-```go
-outReq.ContentLength = r.ContentLength                         // before
-outReq.Body = io.NopCloser(strings.NewReader(string(reqBody))) // edited body
+```text
+pending ──► intercepted ── forward ──► completed or failed
+   │                    └─ drop, timeout ──► dropped
+   └── not paused ───────────────────► completed or failed
 ```
 
-Editing a body to a different length made Go's transport refuse to send
-it (`http: ContentLength=5 with Body length 25`): the flow failed and the
-browser got `502`. The MITM path was already right
-(`outReq.ContentLength = int64(len(reqBody))`). The fix builds the
-request with `bytes.NewReader(reqBody)`, so the length always comes from
-the bytes actually sent; `TestInterceptForwardWithEditedBodyOfDifferentLength`
-guards it (chapter 10, bug 3).
+## In depth
+
+### Why the channel has room for one message
+
+With `make(chan T, 1)`, the first send succeeds immediately, even if the
+request goroutine isn't waiting yet or has just given up. An unbuffered channel
+could freeze the UI in exactly that moment.
+
+A *second* decision for the same flow could still block, because nobody reads
+it. `decideOn` therefore sends without blocking:
+
+```go
+select {
+case ch.(chan T) <- v:
+default: // already decided: the first decision wins
+}
+```
+
+The guard is `TestInterceptCommandsNeverBlockTheCaller`.
+
+### Register first, announce second
+
+`waitFor` stores the channel **before** it publishes the event. In the opposite
+order, a very fast decision would find no channel and get lost, and the request
+would wait for five minutes. `TestImmediateInterceptDecisionIsNotLost` covers
+this.
+
+The function is generic, `waitFor[T any]`, because requests and responses need
+different decision types but the same waiting logic.
+
+### Four ways out
+
+| What happens | Recorded reason | Client gets |
+|---|---|---|
+| You decide | none | the response, or 403 for a dropped request |
+| The client leaves | `client disconnected` | nothing, it is gone |
+| Ouroboros closes | `proxy shutting down` | 403 |
+| Five minutes pass | `intercept timeout` | 504 |
+
+The numbers are for requests. A dropped response is always answered with 502.
+
+`defer m.Delete(id)` and `defer timer.Stop()` clean up on every path, so
+nothing outlives the wait.
+
+One gap to know: for HTTP/1.1 inside TLS, the context belongs to the CONNECT
+request, and after `Hijack` nobody watches that socket. If the browser tab
+closes during a pause, only the timer or a shutdown ends the wait. HTTP/2
+streams don't have this problem.
+
+### Why a `sync.Map`
+
+Many request goroutines add and delete entries while the UI looks them up. Each
+key is written once and deleted once, which is the case `sync.Map` was made
+for. A plain map with a mutex would work too.
+
+### Edits cannot leave the scope
+
+`ResolveEditedURL` resolves the URL you typed against the original one. It
+returns an error if the new URL is not in scope. (If the original was already
+out of scope, you may still edit the request, as long as the host stays the
+same.) Both the UI and the proxy call this function: the UI can then show the
+problem while the request stays paused, and the proxy makes sure the rule holds
+even if the UI has a bug.
+
+An edit also applies to one request only. An earlier version stored the edited
+host for the whole connection, so every later request on it went to the wrong
+server (chapter 10, round 3).
+
+### What happens to the body
+
+- **Untouched fields are not sent back.** `interceptEdits` compares your
+  version with the captured one. A binary body you didn't change is therefore
+  forwarded byte for byte, not as the text an editor would have made of it.
+- **The length is computed from the bytes that are sent.** It was once copied
+  from the original request, and every edit that changed the length failed
+  (chapter 10, bug 3).
+- **Bodies over 10 MiB** are only partly in memory. You can edit the headers,
+  and the body is streamed on unchanged. The body itself is locked.
+- **Truncated and live responses** are never paused.
 
 ### The UI side
 
-- `msg.InterceptionRequired` carries only the **ID**. The UI re-reads the
-  flow from the store (`GetFlow`), so it gets a stable snapshot instead of
-  a pointer the proxy goroutine is still mutating (with SQLite it is a
-  fresh copy; with the in-memory store it is the same pointer).
-- The **Intercept Queue** (`tui/intercept.go`) is a table of paused flows.
-  On the first intercepted flow the app opens it as a split pane
-  automatically (`e6378d3`: "queue instead of piling split panes").
-- `enter` opens a **floating** detail editor (a centered modal, 84 % × 86 %
-  of the screen), so the queue stays visible underneath.
-- In the editor: `e`/`i` enters insert mode on method / URL / headers /
-  body, `tab`/`j`/`k` moves between fields, `f` forwards *with edits*
-  (even from insert mode), `d` drops, `r` swaps to a Repeater on the same
-  flow, `esc`/`q` closes the overlay **without** deciding (the request
-  stays paused).
-- **Repeater on a paused flow:** if you send from a Repeater whose flow is
-  still pending, the app routes the edits into the intercept channel
-  instead of making a separate request (`app.go`, `repeaterSendMsg`), so
-  "edit in Repeater, then send" also releases the original.
-- `C` in the queue drops everything pending.
+- The event carries only the ID. The UI loads the flow from the store and so
+  gets its own copy.
+- If loading fails, the flow still appears in the queue. The client is waiting,
+  so you must be able to release it.
+- The queue opens by itself the first time something pauses. `Enter` opens a
+  floating editor above it, so the queue stays visible.
+- `Esc` closes the editor **without** deciding. The request stays paused.
+- `C` drops everything in the queue.
+- If you send a paused flow from the Repeater, the original is released with
+  your edits instead of a second request being sent.
 
-### Flow states recap
+### Switching interception on is thread-safe
 
-```text
-pending ──(intercept matches)──► intercepted ──f──► completed / failed
-   │                                  ├────d──────► dropped
-   │                                  └──5 min────► dropped
-   └──(no intercept)──────────────────────────────► completed / failed
-```
+The switch replaces the whole rule set. Request goroutines read it on every
+request, so it lives in an `atomic.Pointer`. It used to be an ordinary field,
+which was a data race (chapter 9).
 
-A flow is saved **twice** when intercepted (once as `intercepted`, once
-final). `INSERT OR REPLACE` makes that an update in SQLite. The in-memory
-store used to append instead, so the flow appeared twice; it now replaces
-by ID (chapter 10, bug 6).
+### Tests to know
 
-### Thread-safety of turning intercept on
-
-`setInterceptEnabled` builds a new `intercept.Matcher` and calls
-`proxy.SetInterceptService`. Proxy goroutines read the service on every
-request. It used to be a plain struct field, which was a **data race**
-(proven with `go test -race`; chapter 9). It is now stored in an
-`atomic.Pointer[interceptHolder]` and read with one `Load` per request
-(`shouldIntercept`), the same pattern the scope matcher uses.
+| Test | Protects |
+|---|---|
+| `TestProxyCloseUnblocksPendingIntercept` | Shutdown while something is paused |
+| `TestInterceptEditCannotRetargetOutOfScope` | The scope check on edits |
+| `TestHeaderEditKeepsBodyBeyondCaptureLimit` | Editing headers of a large upload |
+| `TestResponseInterceptForwardEditedAndDrop` | Response interception |
+| `TestSetInterceptServiceDuringTraffic` | The switch, under the race detector |

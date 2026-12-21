@@ -1,423 +1,368 @@
 # 10. Bugs we hit (war stories)
 
-Interviewers love "tell me about a hard bug". Each story below has the
-same shape: **symptom → how it was found → root cause → fix → how we made
-sure it never comes back.** Learn three or four well.
+"Tell me about a hard bug" is a favorite interview question. Every story here
+has the same shape: **symptom → cause → fix → guard → lesson.** Learn three or
+four well enough to tell them in two minutes.
 
-The second half of the chapter covers **six bugs found while writing this
-guide** (2026-12-02). Each was first reproduced with a throwaway test,
-then fixed test-first: a regression test was written, watched to fail for
-the right reason, and then made to pass. An honest "here is a bug I found
-in my own code, here is the proof, here is the fix, here is the test that
-guards it" is one of the strongest answers you can give.
+Good choices to start with:
 
-## ELI10
+- [The memory limit that cut off uploads](#1-the-memory-limit-that-cut-off-the-payload-930a5c3): a fix that caused a worse bug
+- [The Repeater that never showed a response](#bug-1-the-repeater-never-showed-the-response): what a refactoring can break
+- [The data race nobody saw](#bug-4-a-data-race-on-the-intercept-switch): what "race-free" tests prove
+- [Live streams that never arrived](#1-live-streams-never-reached-the-browser): a correct program that is useless for one kind of traffic
 
-A bug is like a squeaky stair. You don't just put a rug on it. You find
-*which* board squeaks, *why* (a loose nail), fix the nail, and then put a
-little sign on that stair that says "check this nail" so whoever works on
-the house later checks it too. The sign is a **test**.
+## Easy
 
-## ELI-Fresher: the fixed stories
+A bug is like a squeaky stair. You don't put a rug over it. You find *which*
+board squeaks and *why*, fix the loose nail, and leave a little sign there:
+"check this nail". Whoever works on the house later will check it too. The sign
+is a **test**.
 
-### 1. Pressing `s` on a host did nothing (`c98ec73`)
+## Medium
 
-- **Symptom:** in History, `s` should toggle the selected host in or out
-  of scope. The Scope column badge never changed.
-- **Root cause:** `flow.Host` for HTTPS flows came from the CONNECT line
-  and kept the port (`hackerone.com:443`). The toggle created a literal
-  host rule `hackerone.com:443`, but the matcher compares against
-  `url.Hostname()`, which strips the port (`hackerone.com`). The rule
-  could never match.
-- **Fix:** strip the port with `net.SplitHostPort` everywhere a host
-  becomes a rule or is looked up (toggle, import, import-all,
-  `HostStatus`, `RemoveHostRules`).
-- **Guard:** the toggle test now uses `toggle.example.com:443`.
-- **Lesson:** normalise at the boundary. A "host" in one module and a
-  "hostname" in another are different types wearing the same `string`.
+### Stories from the first weeks
 
-### 2. Toggle worked once, then never came back (`906eb30`)
+#### 1. Pressing `s` on a host did nothing (`c98ec73`)
 
-- **Symptom:** `s` moved a host *out* of scope, but pressing it again
-  did not bring it back.
-- **Root cause:** each press **added** a rule without removing the old
-  one. After two presses there were `include` and `exclude` rules for the
-  same host at the same priority, and the matcher's tie-break says
-  **exclude wins** (a deliberate safety rule). The host was stuck out.
-- **A second trap in the fix:** you must read the current status
-  **before** removing the old rules. Remove first, and the default `*`
-  include shows through, so the toggle thinks the host is in scope and
-  excludes it again.
-- **Fix:** `RemoveHostRules(host)` then add exactly one rule, deciding
-  direction from the status read beforehand.
-- **Guard:** a test toggles three times back and forth and asserts no
-  duplicate rules.
-- **Lesson:** a toggle must be idempotent over state, not a log of
-  actions.
+- **Symptom:** `s` in History should put a host in or out of scope. Nothing
+  happened.
+- **Cause:** HTTPS flows took their host from the CONNECT line, port included:
+  `hackerone.com:443`. The toggle made a rule for that text, but the matcher
+  compares host names without a port. The rule could never match.
+- **Fix:** remove the port wherever a host becomes a rule.
+- **Guard:** the toggle test uses `toggle.example.com:443`.
+- **Lesson:** clean up values where they enter. A "host" in one place and a
+  "host name" in another are different things that share the type `string`.
 
-### 3. Second recon run crashed: *send on closed channel* (`f6af54e`)
+#### 2. Pressing `s` twice left the host stuck (`906eb30`)
 
-- **Symptom:** run recon once, fine; run it on another target, the
-  program panics.
-- **Root cause:** the engine **closed** its progress channel at the end of
-  a run, as if each run owned it. The channel belongs to the engine and
-  lives across runs; the next run's first `progressCh <- update`
-  panicked.
-- **Fix:** do not close a channel you will send on again; the same commit
-  also moved the recon run itself into a Cmd so typing in the target box
-  never waits on the engine.
-- **Guard:** `TestEngine_CanRunDifferentTargetsSequentially`,
-  `TestAppReconTypingDoesNotBlock`.
-- **Lesson:** a channel has one owner who closes it, and only when no
-  more sends can happen. Shared long-lived channels and per-run lifecycles
-  do not mix (see bug 2 in the second half for the sequel).
+- **Symptom:** `s` took a host out of scope, but a second press didn't bring it
+  back.
+- **Cause:** every press **added** a rule. After two presses there was an
+  include and an exclude rule with the same priority, and exclude wins ties.
+- **A trap in the fix:** read the current status *before* removing the old
+  rules. Afterwards the default `*` rule shows through, and the toggle draws
+  the wrong conclusion.
+- **Fix:** remove the old rules for the host, then add exactly one.
+- **Lesson:** a toggle must set a state, not keep a list of actions.
 
-### 4. Split panes drifted out of alignment (`11e54b0`)
+#### 3. The second Recon run crashed (`f6af54e`)
 
-- **Symptom:** with two panes side by side, the right pane's border was
-  pushed right and lines wrapped.
-- **Root cause:** padding was computed with `len(line)`, which counts
-  **bytes**. Colour escapes add bytes with zero width; box-drawing
-  characters (`│ ─ ┌`) are 3 bytes but 1 column.
-- **Fix:** measure with `lipgloss.Width` (display columns), clamp inner
-  sizes to at least 1 (tiny terminals used to panic), and quit cleanly
-  when the last pane is closed.
-- **Lesson:** bytes, runes, grapheme clusters and display columns are four
-  different lengths. Terminals care about the last one.
+- **Symptom:** the first run worked. The second crashed with *send on closed
+  channel*.
+- **Cause:** each run closed the progress channel at its end. But the channel
+  belonged to the engine and was needed again.
+- **Fix:** don't close a channel that will be used again.
+- **Guard:** `TestEngine_CanRunDifferentTargetsSequentially`.
+- **Lesson:** a channel has one owner. Only the owner closes it, and only when
+  nobody will send again.
 
-### 5. The rename would have broken every user's HTTPS (`7a4faa5`)
+#### 4. Panes drifted out of line (`11e54b0`)
 
-- **Symptom (caught before users hit it):** renaming Sentinel to
-  Ouroboros moved the config directory, so a new CA would be generated,
-  and every browser that trusted the old CA would show certificate errors
-  on every site.
-- **Fix:** on start, if `~/.config/sentinel/ca.pem` and its key exist,
-  use them and copy them to the new directory.
-- **Guard:** `TestLoadOrGenerateCA_MigratesLegacySentinelCA` (uses a
-  temporary `HOME`).
-- **Lesson:** user state includes things the user installed *elsewhere*
-  because of you (a trust anchor in the OS store).
+- **Symptom:** with two panes side by side, the right border was crooked.
+- **Cause:** padding was computed with `len()`, which counts bytes. The
+  character `│` has three bytes but takes one column. Color codes take none.
+- **Fix:** measure with `lipgloss.Width`.
+- **Lesson:** bytes, characters and screen columns are different lengths.
 
-### 6. Binary responses scrambled the terminal (`e6378d3`)
+#### 5. A rename that would have broken HTTPS (`7a4faa5`)
 
-- **Symptom:** opening an image or gzip response in Detail filled the
-  screen with garbage and broke the layout.
-- **Root cause:** raw response bytes, including control characters and
-  escape sequences, were written straight into the terminal.
-- **Fix:** decompress gzip for display, cap at 4 KB, detect binary and
-  show a hex dump, reject invalid UTF-8, replace control characters with
-  `·`.
-- **Related:** the same commit wrote down the rule for the proxy: never
-  log to stdout/stderr while the UI runs (it corrupts the alternate
-  screen); TLS handshake failures are reported as data, a failed flow with
-  a fault classification and an install hint. (`main.go` still breaks the
-  rule in two places; see the table at the end of this chapter.)
-- **Lesson:** anything from the network is hostile input to your
-  *terminal*, not just to your parser.
+- **Symptom:** none, because it was noticed in time. Renaming Sentinel to
+  Ouroboros moved the configuration directory. A new CA would have been
+  created, and every browser would have rejected every site.
+- **Fix:** use the old CA if it exists, and copy it over.
+- **Guard:** `TestLoadOrGenerateCA_MigratesLegacySentinelCA`.
+- **Lesson:** user data includes what people installed *elsewhere* because of
+  your program.
 
-### 7. Every intercepted request opened a new split (`e6378d3`)
+#### 6. Images scrambled the terminal (`e6378d3`)
 
-- **Symptom:** with intercept on, a page load with 30 requests opened 30
-  panes.
-- **Fix:** an Intercept Queue pane (opened once, automatically) and a
-  floating editor overlay for the selected flow.
-- **Lesson:** design for the burst, not the single event.
+- **Symptom:** opening an image filled the screen with garbage.
+- **Cause:** raw response bytes were written straight to the terminal, which
+  obeyed the control sequences among them.
+- **Fix:** show binary data as a hex dump and replace control characters.
+- **Lesson:** data from the network is a danger to your *terminal*, not only to
+  your parser.
 
-### 8. "Scope everything" vs "scope nothing" (`d4b1fe3` and back)
+#### 7. Thirty requests opened thirty panes (`e6378d3`)
 
-Not a crash, a product bug in both directions. Starting with `*` in scope
-decrypted and stored all background browser traffic; starting empty made
-the first experience an empty History. The project went empty-by-default
-with the filter on, then back to `*` with the filter off. Have a view:
-I would ship empty scope **plus** an onboarding prompt ("which domain are
-you testing?") and keep the filter off, so safety and visibility do not
-fight.
+- **Symptom:** with interception on, loading one page split the screen into
+  dozens of panes.
+- **Fix:** one queue for all paused messages, and a floating editor.
+- **Lesson:** design for the burst, not for the single event.
 
-### 9. `go install` did not work (`cd088f3`)
+#### 8. Everything in scope, or nothing? (`d4b1fe3` and back)
 
-- **Symptom:** `go install github.com/TsaH0/ouroboros/cmd/ouroboros@latest`
-  failed.
-- **Root cause:** `go.mod` said `module ouroboros`. The module path must
-  match the repository path for the Go proxy to resolve it.
-- **Fix:** `module github.com/TsaH0/ouroboros` and rewrite every import.
+Not a crash but a product decision, made twice. With everything in scope,
+Ouroboros recorded all background traffic of the browser. With nothing in
+scope, new users saw an empty screen. The project returned to "everything". A
+good opinion to have: start with nothing in scope, but *ask* on first start
+which host you want to test.
 
-### 10. Two panes with the same ID (`44f720f`)
+#### 9. `go install` failed (`cd088f3`)
 
-- **Problem:** the workspace finds, focuses and closes panes **by ID**,
-  and every History view called itself `"history"`. After `Ctrl+w s`
-  there were two panes the workspace could not tell apart: `FocusPane`,
-  `CloseFocused` and `replaceLeaf` all match the first pane with that ID.
-- **Fix:** `nextViewID(prefix)` adds a counter (`history-2`,
-  `repeater-3`, ...), used for every pane the app creates.
-- **Guard:** `TestWorkspaceSplitKeyProducesUniquePane` asserts the two
-  panes after a split have different IDs.
-- **Lesson:** if a container addresses children by key, the key must be
-  unique by construction, not by convention.
+- **Cause:** `go.mod` named the module `ouroboros`. The name must be the path
+  of the repository, or Go cannot find it.
+- **Fix:** use `github.com/TsaH0/ouroboros` and adjust every import.
 
-## ELI-Professional: six bugs found while writing this guide (fixed)
+#### 10. Two panes with one name (`44f720f`)
 
-All six were reproduced on 2026-12-02 with probe tests and then fixed with
-regression tests (115 tests at that point, 135 after the MCP server; `go vet`, `go test` and `go test -race`
-all pass). Two of them (1 and 2) were **regressions from one commit**,
-`47cff31` ("workspace and pane manager milestone", 2026-08-07). That
-refactor moved screens from "the app holds one sub-model per mode" to "the
-workspace holds panes", and in doing so dropped two message handlers that
-the tests did not cover. That is the story to tell: *the tests covered key
-routing thoroughly and result delivery not at all, so a refactor that
-broke result delivery passed every test.* The fix for both came with tests
-of exactly that missing kind: inject the result message, assert it
-reaches the screen.
+- **Cause:** panes are found by ID, and every History pane was called
+  `"history"`. Commands hit the first one, not the right one.
+- **Fix:** number the IDs.
+- **Guard:** `TestWorkspaceSplitKeyProducesUniquePane`.
+- **Lesson:** if things are found by key, make keys unique by construction, not
+  by agreement.
 
-### Bug 1: Repeater never showed the response
+## In depth
 
-- **Symptom:** in Repeater, press `s`: the request was sent (visible in
-  the target's logs) but the response area stayed empty. Sending to an
-  out-of-scope host did nothing at all, with no prompt.
-- **Root cause:** before `47cff31`, `AppModel.Update` handled
-  `repeaterResultMsg` with `setRepeaterResponse(m.repeater, ...)` and
-  `repeaterScopeBlockMsg` with `m.repeater.scopeBlocked = true`. The
-  refactor replaced both with "forward to the workspace", but
-  `RepeaterModel.Update` had no case for either message, and a Repeater
-  opened from History is a **floating overlay**, which the workspace
-  broadcast never reaches anyway.
-- **Fix:**
-  - `RepeaterModel.Update` handles both messages.
-  - Messages carry an **origin** (the sending view's ID). The
-    `repeaterView` adapter stamps it on every outgoing send, and each
-    view ignores results addressed to another one, so two open Repeaters
-    can never show each other's responses.
-  - `AppModel.deliverToRepeaters` sends results to the floating
-    Repeater *and* to the panes.
-  - `y` on the out-of-scope prompt now sends with `override: true`, which
-    the app routes to `ReplayOverride` (until then that method had no
-    caller, so confirming did nothing).
-  - Because responses are now actually drawn, the body goes through the
-    same `renderBody` as Detail (gzip, binary → hex, 4 KB cap, control
-    characters replaced) and header values through `sanitizeForTUI`. A
-    response containing `ESC[2J` can no longer clear your screen.
-- **Guards** (`internal/tui/repeater_result_test.go`):
-  `TestRepeaterPaneShowsReplayResponse`,
-  `TestRepeaterPaneIgnoresAnotherRepeatersResponse`,
-  `TestRepeaterSendIsStampedWithItsOrigin`,
-  `TestAppDeliversReplayResultToFloatingRepeater`,
-  `TestRepeaterOutOfScopeAsksThenConfirmedSendOverrides`,
-  `TestAppConfirmedOutOfScopeSendUsesReplayOverride`,
-  `TestRepeaterResponseBodyIsSanitized`.
+### Round 1: six bugs found while writing this guide
 
-### Bug 2: the fourth recon run in a session hung forever
+Explaining code line by line is a good way to find bugs. These six turned up on
+2026-12-02 while this guide was being written. Each was first proven with a
+failing test, then fixed (`dbda867`).
 
-- **Symptom:** recon worked three times; the fourth new target spun
-  forever.
-- **Proof:** an engine with five fake providers and a consumer that read
-  exactly one progress update: runs 1–3 finished with 9, 19, 29 updates
-  buffered; run 4 blocked with the buffer full at 32/32.
-- **Root cause:** the UI reads progress with a Cmd that returns **one**
-  update and must be issued again after each update. It was until
-  `47cff31`, which replaced the handler with "forward to the workspace".
-  Each run sends 2 updates per provider (10 with 5 providers) into a
-  32-slot channel, so the fourth run filled it, the provider goroutines
-  blocked on send, and `wg.Wait()` never returned.
-- **Fix, two layers:**
-  1. The UI re-arms `waitForReconProgress` after every update.
-  2. The engine sends progress **without blocking**
-     (`select { case ch <- u: default: }` in `Engine.emit`). Progress is
-     advisory; dropping an update is acceptable, stalling the pipeline is
-     not. Even with no reader at all, runs now complete.
-- **Guards:** `TestAppKeepsListeningForReconProgress` (tui) and
-  `TestEngine_ProgressNeverBlocksRuns` (six runs, no reader).
-- **Still worth improving:** a per-run progress channel closed at the end
-  of the run would remove the shared channel entirely.
+Bugs 1 and 2 came from the same commit, `47cff31`, which introduced the pane
+manager. It moved the screens to a new structure and lost two message handlers.
+The tests covered key presses thoroughly and the arrival of results not at all,
+so they all still passed.
 
-### Bug 3: editing a plain-HTTP request body broke it
+#### Bug 1: the Repeater never showed the response
 
-- **Symptom:** intercept a plain-HTTP POST, change the body length,
-  forward: the browser got `502 upstream request failed`, and the flow
-  error said `http: ContentLength=5 with Body length 25`.
-- **Root cause:** `outReq.ContentLength = r.ContentLength` kept the
-  client's original length while the body was the edited one; Go's
-  transport refuses the mismatch. The MITM path used `len(reqBody)` and was
-  correct, so the two copies of "build the upstream request" had diverged.
-- **Fix:** build the request with `bytes.NewReader(reqBody)`, which sets
-  `ContentLength` from the bytes actually sent (and drops a needless
-  `string` copy).
+- **Symptom:** the request was sent, but the response area stayed empty. For a
+  host outside the scope, nothing happened at all.
+- **Cause:** the refactoring replaced two handlers with "pass it on to the
+  panes". But the Repeater didn't know these messages, and as a floating window
+  it isn't a pane anyway.
+- **Fix:** the Repeater handles both messages. Results carry the ID of the view
+  that sent the request, and the app delivers them to floating windows too.
+- **Guard:** seven tests in `internal/tui/repeater_result_test.go`, among them
+  `TestAppDeliversReplayResultToFloatingRepeater`.
+- **Lesson:** test that a result *arrives*, not only that an action starts.
+
+#### Bug 2: the fourth Recon run hung forever
+
+- **Symptom:** three runs worked. The fourth never finished.
+- **Cause:** the UI must ask for each progress update again. After the
+  refactoring it asked only once. Every run left about ten unread updates in a
+  channel with 32 places. In the fourth run the channel was full, and the
+  providers waited forever.
+- **Fix, twice:** the UI asks again after each update, and the engine skips an
+  update when the channel is full.
+- **Guard:** `TestAppKeepsListeningForReconProgress`,
+  `TestEngine_ProgressNeverBlocksRuns`.
+- **Lesson:** information that is nice to have must never block real work.
+
+#### Bug 3: editing a request body broke the request
+
+- **Symptom:** after changing the length of a body, the browser got a 502.
+- **Cause:** the new request kept the `Content-Length` of the original. The
+  code for HTTPS did it correctly; the copy for HTTP did not.
+- **Fix:** take the length from the bytes that are sent. Later, both copies
+  became one pipeline.
 - **Guard:** `TestInterceptForwardWithEditedBodyOfDifferentLength`.
+- **Lesson:** two copies of the same logic will drift apart.
 
-### Bug 4: data race on the intercept switch
+#### Bug 4: a data race on the intercept switch
 
-- **Symptom:** none visible; undefined behaviour under the Go memory model
-  (an interface is two words, so a torn read can crash).
-- **Root cause:** `SetInterceptService` assigned a plain field from the UI
-  goroutine while every request goroutine read it.
-- **Fix:** the service lives in an `atomic.Pointer[interceptHolder]`
-  (a one-field struct, because an interface value cannot be stored in
-  `atomic.Pointer` directly); requests call `shouldIntercept`, which does
-  one atomic `Load`. Same pattern as the scope matcher.
-- **Guard:** `TestSetInterceptServiceDuringTraffic` toggles the service
-  200 times during 20 requests. Under `go test -race` it reported the race
-  before the fix and is clean after. (Under plain `go test` it passes
-  either way; it is a race-detector test, which is why `make test-race`
-  matters.)
+- **Symptom:** none that anyone saw.
+- **Cause:** the UI replaced an ordinary field while request goroutines read
+  it.
+- **Fix:** an `atomic.Pointer`.
+- **Guard:** `TestSetInterceptServiceDuringTraffic`. It switches 200 times
+  during 20 requests, and reported the race before the fix.
+- **Lesson:** the race detector finds only what the tests actually do at the
+  same time.
 
-### Bug 5: `--install-skill` installed a broken skill
+#### Bug 5: the installed skill was broken
 
-- **Symptom:** an agent following the installed `SKILL.md` ran
-  `.../ouroboros-advisor/scripts/query.sh` and got "No such file".
-- **Root cause:** the embedded asset was `internal/skill/assets/query.sh`
-  (flat), while the repo's `skills/ouroboros-advisor/scripts/query.sh`,
-  the README and `SKILL.md` all use `scripts/`. Two copies of the same
-  files drifted in layout.
-- **Fix:** the asset moved to `internal/skill/assets/scripts/query.sh`;
-  the installer keeps relative paths and still marks `query.sh` 0700.
-- **Guards:** `TestInstallPlacesQueryScriptUnderScripts`, and
-  `TestInstalledSkillMatchesRepositorySkill`, which installs to a temp
-  directory and compares every file, path and byte with
-  `skills/ouroboros-advisor/`. The two copies can no longer drift without
-  a failing test.
+- **Symptom:** agents followed the instructions and got "No such file".
+- **Cause:** the skill exists twice, and in one copy the script was in another
+  directory.
+- **Guard:** `TestInstalledSkillMatchesRepositorySkill` compares both copies
+  byte by byte.
+- **Lesson:** if you can't avoid a copy, test that it is equal.
 
-### Bug 6: the in-memory store listed a flow twice
+#### Bug 6: `--memory` listed flows twice
 
-- **Symptom:** with `--memory`, an intercepted (or failed-then-finalised)
-  request appeared twice in History.
-- **Root cause:** `MemoryStore.SaveFlow` appended on every call, while
-  SQLite upserts.
-- **Fix:** replace in place when the ID exists (keeping its position),
-  append otherwise.
-- **Guard:** `TestMemoryStore_SaveFlowTwiceReplaces`. The general cure,
-  not done yet, is a contract test that runs the same assertions against
-  both `Store` implementations.
+- **Cause:** the memory store appended on every save, while SQLite replaced.
+- **Guard:** `TestMemoryStore_SaveFlowTwiceReplaces`.
+- **Lesson:** two implementations of one interface need the same tests.
 
-### Found while fixing, fixed in round 2
+### Round 2: the UI (2026-12-02)
 
-- **Sending from a Repeater on a paused flow closed the wrong pane.** This
-  is now fixed, along with the rest of its class (round 2 below).
+These came from reading every path a key press can take.
 
-## ELI-Professional: TUI bugs, round 2 (2026-12-02, fixed)
+| Bug | Cause | Guard |
+|---|---|---|
+| Typing `/admin/delete` in the editor **dropped the paused request** at the `d` | Letters were commands even in insert mode | `TestDetailInsertModeTypesCommandLetters` |
+| Typing `q` closed the editor and lost the edits | The app looked at keys before the editor did | `TestFloatingDetailStaysOpenWhileTyping` |
+| Shortcuts fired while typing in a detail pane | `IsEditing()` always returned false | `TestDetailPaneInInsertModeSuppressesGlobalKeys` |
+| Forwarding closed the wrong pane | It closed the *focused* pane instead of the right one | `TestForwardAndDropCloseTheMatchingDetailPane` |
+| Closing a nested pane removed its neighbor | The tree code replaced too large a branch | `TestManager_CloseNestedPaneKeepsSibling` |
+| A second decision froze the UI | It waited on a channel nobody would read | `TestInterceptCommandsNeverBlockTheCaller` |
+| A response *header* could control the terminal | Only bodies were cleaned | `TestDetailSanitizesEveryNetworkField` |
+| A tiny gzip body could use gigabytes | The preview unpacked everything | `TestGzipPreviewIsBounded` |
+| Headers changed order on every look | Go's map order is random | `TestHeadersRenderInSortedOrder` |
+| A busy port left the terminal unusable | The port was opened after the UI had started | `TestStartProxyReportsBusyPortBeforeTheUIStarts` |
 
-These were found by reading every key path in `internal/tui` and
-`internal/workspace`. Each one was reproduced by a failing test first
-(`internal/tui/editing_bugs_test.go`, `internal/workspace/workspace_test.go`,
-`internal/proxy/intercept_command_test.go`, `cmd/ouroboros/main_test.go`),
-then fixed.
+### Round 3: reviewing the overhaul (2026-12-02)
 
-### 1. Insert mode treated letters as commands
-- **Symptom:**
-  - In the Repeater, typing `https` sent the request at the `s`, and `j`
-    or `k` jumped to another field.
-  - In the intercept editor, typing `/admin/delete` **dropped the paused
-    request** at the `d`, and `f` forwarded it.
-- **Cause:** the insert-mode key maps included printable keys (`s`, `j`,
-  `k`, `f`, `d`), and these were matched before the key reached the text
-  field.
-- **Fix:** in insert mode, only non-printable keys are commands:
-  - `esc`: back to normal mode
-  - `tab` / `shift+tab`: move between fields
-  - `f5` / `ctrl+j`: send or forward with the edits
-- **Guard:** `TestRepeaterInsertModeTypesCommandLetters`,
-  `TestDetailInsertModeTypesCommandLetters`.
+Seven commits (`b78a16c` to `6a64296`) were written outside this repository and
+delivered as a zip file. They were reviewed one by one. Most fixed real
+problems. One introduced a worse one.
 
-### 2. The floating editor closed while you typed
-- **Symptom:** typing `q` (as in `?q=`) or pressing `esc` to leave insert
-  mode closed the overlay, and the edits were lost.
-- **Cause:** `handleFloatingKey` caught `esc`/`q` before the view did,
-  and closed the overlay whenever the view returned no command. Typing
-  usually returns no command.
-- **Fix:** if the floating view `IsEditing()`, it gets every key.
-- **Guard:** `TestFloatingDetailStaysOpenWhileTyping`,
-  `TestFloatingRepeaterStaysOpenWhileTyping`.
+#### 1. The memory limit that cut off the payload (`930a5c3`)
 
-### 3. Global shortcuts fired while typing in a detail pane
-- **Cause:** `detailView.IsEditing()` always returned `false`, so `4`,
-  `5`, `i`, `N`, `P`, `I` and `:` opened views or toggled intercept
-  mid-word.
-- **Fix:** it now returns `DetailModel.editing`.
-- **Guard:** `TestDetailPaneInInsertModeSuppressesGlobalKeys`.
+- **Symptom:** none in the tests. But a 12 MiB upload reached the server as
+  exactly 10 MiB.
+- **How it was found:** in review. A function returned the value `truncated`,
+  and every caller ignored it.
+- **Cause:** one variable had two jobs: the copy for History, and the bytes to
+  send. Limiting one limited both.
+- **Fix:** separate them. `captured` is the copy, `forwardBody` is what gets
+  sent.
+- **Guard:** `TestHTTPProxyForwardsBodiesLargerThanCaptureLimit` and its HTTPS
+  twin. They set the limit to 16 bytes, so a 100-byte body is already "huge".
+- **Lesson:** *a limit on what you observe must never become a limit on what you
+  deliver.* And test limits with tiny limits, not with huge data.
 
-### 4. Closing the wrong view after forward or drop
-- **Symptom:**
-  - Forward/Drop found the detail pane for the flow, then called
-    `CloseFocused()`, which closes whichever pane has focus.
-  - Sending from a Repeater on a paused flow did the same, and left the
-    flow in the Intercept queue.
-- **Fix:** a new `workspace.Manager.ClosePane(id)`.
-  - `AppModel.finishInterceptedFlow` removes the flow from the queue and
-    closes every detail view of it, floating or in a pane.
-  - `closeView(origin)` closes the exact Repeater that sent the request.
-  - If closing empties the workspace, History reopens.
-  - The app now depends on a small `interceptController` interface
-    instead of `*proxy.Proxy`, so tests can simulate a paused flow.
-- **Guard:** `TestRepeaterForwardOfPausedFlowClosesOnlyThatRepeater`,
-  `TestRepeaterPaneForwardOfPausedFlowClosesThatPane`,
-  `TestForwardAndDropCloseTheMatchingDetailPane`.
+#### 2. Tunnels that never closed (`b78a16c`)
 
-### 5. Closing a nested pane deleted its sibling
-- **Symptom:** with a layout of `p1 | (p2 / p3)`, closing `p3` also
-  removed `p2`.
-- **Cause:** `removeLeaf` asked "is the target *anywhere* in my left
-  subtree?" and, if so, replaced the whole split with the right child.
-- **Fix:** collapse a split only when the target is a **direct leaf
-  child**; otherwise recurse.
-- **Guard:** `TestManager_CloseNestedPaneKeepsSibling`,
-  `TestManager_ClosePaneByID`.
+- **Cause:** each side of a blind tunnel waited for the other to finish.
+- **Fix:** pass on the end of one direction with a half-close.
+- **Guard:** `TestBufferedConnKeepsHalfClose` covers the connection wrapper.
+  The whole tunnel has no test of its own.
 
-### 6. A second forward or drop froze the UI
-- **Cause:** each paused flow has a decision channel with room for one
-  result. A second decision for the same flow did a blocking send on the
-  UI goroutine, and nothing would ever read it.
-- **Fix:** `Proxy.decide` sends without blocking. The first decision
-  wins.
-- **Guard:** `TestInterceptCommandsNeverBlockTheCaller`.
+#### 3. One edit redirected a whole connection (`b78a16c`)
 
-### 7. Terminal escape injection outside bodies
-- **Symptom:**
-  - The detail view printed the method, URL, version, headers and error
-    text raw, so a response header could clear the screen, retitle the
-    window or write the clipboard (OSC 52).
-  - `sanitizeForTUI` also let CR and C1 controls through. U+009B is an
-    8-bit CSI in some terminals.
-- **Fix:**
-  - Every network field goes through `sanitizeForTUI`.
-  - CRLF becomes LF, and a lone CR becomes `·`.
-  - C1 controls are replaced.
-  - Repeater errors are sanitised too.
-- **Guard:** `TestDetailSanitizesEveryNetworkField`,
-  `TestSanitizeForTUIStripsC1AndCarriageReturn`.
+- **Cause:** an edited host was stored in a variable of the *connection*. All
+  later requests on it went to the edited host.
+- **Fix:** the target now belongs to the single request.
 
-### 8. A gzip bomb in the preview
-- **Cause:** `tryGzip` inflated the whole body to show a 4 KB preview,
-  so a few KB of gzip could allocate gigabytes.
-- **Fix:** decompression stops at 64 KiB, and the preview says it was
-  truncated.
-- **Guard:** `TestGzipPreviewIsBounded` (64 MiB of zeros).
+#### 4. Smaller fixes
 
-### 9. Headers reshuffled on every open
-- **Cause:** Go randomises map iteration order.
-- **Fix:** sort headers case-insensitively, in the detail view, both
-  editors and the Repeater response.
-- **Guard:** `TestHeadersRenderInSortedOrder`.
+- The certificate cache grew without limit (`TestCertCacheBoundedAndCAScoped`).
+- Paused requests blocked the shutdown
+  (`TestProxyCloseUnblocksPendingIntercept`).
+- Without a scope, CONNECT crashed (`TestHandleConnectNilScopeDoesNotPanic`).
+- The Repeater ignored an edited `Host` header
+  (`TestHTTPService_Replay_HostOverrideAndNoRedirect`).
 
-### 10. Logs drawn over the TUI, and a broken terminal on a busy port
-- **Cause:**
-  - The proxy bound its port inside a goroutine after the TUI started. A
-    busy port called `log.Fatalf` on the alternate screen and exited with
-    the terminal still in raw mode.
-  - `http.Server` also logs connection errors to stderr by default.
-- **Fix:**
-  - `startProxy` binds first, so errors print on a normal terminal before
-    the UI starts.
-  - Server errors and any later `log` output go to
-    `~/.config/ouroboros/ouroboros.log`.
-- **Guard:** `TestStartProxyReportsBusyPortBeforeTheUIStarts`,
-  `TestStartProxyServesAndLogsToTheGivenLogger`.
+#### 5. Check, then act (`930a5c3`)
 
-### Smaller issues worth knowing (not proven by a failing test)
+- **Cause:** the Recon cache noticed an expired entry under one lock and deleted
+  it under another. A fresh entry stored in between was lost.
+- **Fix:** check again under the second lock.
 
-| Issue | Why it matters |
+### Round 4: a hunt through the whole program (2026-12-21)
+
+After a large extension (`4846a40`), every part was tested against real traffic
+and reviewed for the question "is this true for *all* traffic?" The fixes are in
+`043b222` and `b6057a1`.
+
+#### 1. Live streams never reached the browser
+
+- **Symptom:** pages with live updates stayed empty as long as the proxy was in
+  use.
+- **Cause:** every response was read to its end before it was passed on. A
+  server-sent event stream has no end.
+- **Fix:** recognize such responses and relay each piece as it arrives.
+- **Guard:** `TestEventStreamReachesTheClientWhileOpen`. The server in this
+  test keeps the stream open until the client has received the first event.
+- **Lesson:** "works" depends on the traffic you tried. List the kinds that
+  exist, not the ones you happen to use.
+
+#### 2. The proxy changed the requests it was meant to observe
+
+- **Symptom:** servers saw a `User-Agent` the client had never sent, and a
+  special `Host` header was lost.
+- **Cause:** Go's HTTP client fills in what is missing. That is helpful for a
+  client and wrong for a proxy.
+- **Fix:** `upstreamHeaders` sends what the client wrote. One change is
+  deliberate: Brotli is removed from `Accept-Encoding`, because Ouroboros
+  can't decode it.
+- **Guard:** `TestRequestReachesUpstreamUnchanged`.
+
+#### 3. The scanner was blind to compressed pages
+
+- **Symptom:** the scanner found almost nothing on real sites, but passed all
+  its tests.
+- **Cause:** real servers compress their responses, and the checks searched the
+  compressed bytes. The test data was never compressed.
+- **Fix:** scanner, hooks, search and MCP tools all decode bodies through
+  `internal/httpenc`.
+- **Guard:** `TestResponseHooksSeeDecompressedBodies`,
+  `TestCompressedBodiesAreReadable`.
+- **Lesson:** test data that is simpler than reality hides bugs.
+
+#### 4. Two answers to the same search
+
+- **Symptom:** a filter found a flow while it was new, but not after a restart.
+- **Cause:** live flows are matched in Go and stored ones in SQL. The two
+  disagreed on upper and lower case, special characters and missing values.
+- **Guard:** `TestRandomQueriesAgree` compares both on thousands of random
+  queries.
+- **Lesson:** if something is implemented twice, let the two versions check
+  each other.
+
+#### 5. An edit could leave the scope
+
+- **Symptom:** by editing the URL of a paused request, you could send it to any
+  host, without a question.
+- **Fix:** `ResolveEditedURL`, used for edits by hand, for rules and for
+  extensions.
+- **Guard:** `TestInterceptEditCannotRetargetOutOfScope`,
+  `TestHooksCannotLeaveTheScope`.
+- **Lesson:** a rule must be checked where the action happens, on every path
+  that leads there.
+
+#### 6. Wiped traffic was still in the file
+
+- **Symptom:** after wiping, old tokens could still be read from the database
+  file.
+- **Cause:** SQLite marks deleted space as free but doesn't erase it. The
+  write-ahead log held another copy.
+- **Fix:** `VACUUM`, then empty the log.
+- **Guard:** `TestClearedTrafficLeavesTheFile` searches the file for the secret.
+
+#### 7. The parser that never matched
+
+- **Symptom:** Recon never reported a known vulnerability.
+- **Cause:** the code expected `searchsploit` to use different names in its JSON
+  than it really does. The test used the same wrong names.
+- **Fix:** read the real names, and test with real output.
+- **Lesson:** a made-up example of someone else's format proves only that you
+  agree with yourself.
+
+#### 8. The rest
+
+| Bug | Guard |
 |---|---|
-| Proxy listens on `:8080`, README says `127.0.0.1:8080` | Open proxy on the LAN. |
-| ~~`main.go` logs from the listener goroutine after the UI starts~~ (fixed, round 2 #10) | `log.Printf("proxy listening…")` can land on the alternate screen; worse, if the port is taken, `log.Fatalf` exits **without restoring the terminal** (raw mode, alternate screen). Bind the listener *before* `program.Run()` (`net.Listen`, then `server.Serve(ln)`) so the error is reported on a normal terminal. |
-| A regex that fails to compile freezes scope silently | `rebuild` keeps the old matcher and every later change looks ignored. |
-| `query.sh` builds SQL by string interpolation | With an LLM agent reading attacker-controlled traffic, prompt injection → SQL. **Fixed for the recommended path:** the MCP server binds every parameter, escapes `LIKE` wildcards and is `query_only` (chapter 13, `TestSearchFlowsIsInjectionSafe`). The script itself still interpolates. |
-| Bodies fully buffered, no cap (`tryGzip` now capped, round 2 #8) | Memory blow-up on large downloads or gzip bombs; streaming responses break. |
-| Edited MITM URL can switch to another host without a scope check | Intercept edits bypass scope. |
-| Recon target starting with `-` | Becomes a tool option (argument injection). |
-| `ListFlows` loads all bodies to draw a table | Slow start-up on big projects. |
+| An invalid scope rule froze the scope silently | `TestInvalidRegexIsRejectedAndScopeKeepsWorking` |
+| A damaged CA was silently replaced | `TestDamagedCAIsNotReplaced` |
+| A request to the proxy's own address looped forever | `TestProxyDoesNotProxyToItself` |
+| Broken-off uploads were forwarded as if complete | `TestIncompleteUploadIsNotForwarded` |
+| Other users could read a new database | `TestDatabaseIsPrivateAndPathIsLiteral` |
+| The proxy listened on every network interface by default | the default is now `127.0.0.1:8080`, with a warning for others |
+| Recon results were never saved | `TestReconRunsArePersistedOncePerRun` |
+| Opening History loaded every body into memory | `TestHistoryKeepsBodiesOutOfMemory` |
+
+#### 9. Found while rewriting this guide
+
+Explaining the code found bugs again:
+
+- The scope pattern `*.shop.*` matched nothing, because everything after the
+  leading `*.` was taken literally. An *exclude* rule like that protected
+  nothing (`TestWildcardsAfterALeadingStarDot`).
+- The body commands of the old agent script failed on every current database
+  (`TestQueryScriptReadsTheCurrentSchema`).
+
+### What the bugs have in common
+
+1. **Most were hidden by tests that were too kind:** small bodies, uncompressed
+   data, invented formats, one thing at a time.
+2. **Copies drift apart:** two request paths, two skill directories, two search
+   engines. Merge them, or compare them in a test.
+3. **Silence is the worst error message.** Ignored return values and skipped
+   rules cost more time than any crash.

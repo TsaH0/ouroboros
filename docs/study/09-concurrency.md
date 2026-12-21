@@ -1,188 +1,160 @@
 # 9. Concurrency: who owns what
 
-## ELI10
+## Easy
 
-Ouroboros is a busy kitchen. Many cooks (one per customer order) work at
-the same time. There is **one waiter** who talks to you and writes on the
-menu board. Cooks never write on the board; they hand the waiter a note.
-Some things are shared by everybody, like the recipe book (scope rules).
-Instead of letting people scribble in the recipe book while others read
-it, Ouroboros prints a **fresh copy** whenever a recipe changes and swaps
-it onto the shelf in one motion; anyone already reading keeps their old
-copy until they finish.
+Ouroboros is a busy kitchen. Many cooks work at once, one per order. There is
+**one waiter** who talks to you and writes on the menu board. Cooks never write
+on it. They put a note on a conveyor belt, and the waiter picks it up.
 
-We found one place where a cook could read a sign at the very moment the
-waiter was replacing it. That is a **data race**, and this chapter shows
-how we caught it and fixed it.
+If the belt is full, a cook throws the note away and carries on. An order must
+never wait for a note.
 
-## ELI-Fresher
+Everyone reads the same recipe book (the scope rules). Nobody edits a book
+while others are reading. When a recipe changes, a **new copy** is printed and
+swapped in one motion. Whoever is still reading keeps the old copy until they
+are done.
 
-### Every goroutine in the program
+## Medium
 
-| Goroutine | Started by | Lives for | Does |
-|---|---|---|---|
-| main | runtime | whole program | wiring, then `program.Run()` (blocks) |
-| Bubble Tea event loop | `program.Run` | whole program | the only caller of `Update` / `View` |
-| Bubble Tea input reader | Bubble Tea | whole program | reads the terminal, sends key Msgs |
-| Cmd goroutines | Bubble Tea, one per Cmd | one Cmd | replay a request, run recon, wait for progress |
-| proxy listener | `go server.ListenAndServe()` | whole program | accepts TCP connections |
-| per connection | `net/http` | one client connection | `ServeHTTP`: plain HTTP, CONNECT, MITM loop |
-| tunnel copiers | `handleConnect` | one blind tunnel | two `io.Copy`, one per direction |
-| recon providers | `Engine.Run` | one provider run | `exec` a tool, parse output |
-| recon waiter | `runProviders` | one phase | `wg.Wait()` then close `doneCh` |
-| upstream transport | `http.Transport` | pooled conns | reading/writing upstream connections |
+### The goroutines
 
-### Every shared thing and how it is protected
+| Goroutine | How many | What it does |
+|---|---|---|
+| `main` | 1 | Builds everything, then waits for the UI |
+| UI event loop | 1 | The only one that runs `Update` and `View` |
+| UI commands | one per `Cmd` | Repeater sends, Recon runs |
+| Bridge | 1 | Passes events from the bus to the UI |
+| Engine consumer | 1 | Feeds logger, site map and scanner |
+| Scanner workers | 2 | Run the checks |
+| HTTP connections | one per connection or HTTP/2 stream | Run `exchange()` |
+| Tunnels and WebSockets | 2 per connection | Copy one direction each |
+| Recon providers | one per tool | Run a program and read its output |
 
-| Shared state | Writers | Readers | Protection |
-|---|---|---|---|
-| UI model (`AppModel` and all panes) | event loop | event loop | **confinement**: one goroutine only |
-| scope rules list | event loop (UI edits) | event loop | `scope.Manager.mu` (`sync.Mutex`) |
-| compiled scope matcher | event loop (`rebuild`) | every proxy goroutine | `atomic.Pointer[Matcher]` + immutability |
-| intercept channels map | proxy goroutines | event loop | `sync.Map` |
-| one intercept channel | event loop (send) | one proxy goroutine (receive) | channel, buffer 1 |
-| leaf cert cache | proxy goroutines | proxy goroutines | `sync.Map` |
-| database | proxy goroutines, event loop | same + external `ouroboros mcp` (≤ 4 `query_only` connections) and `query.sh` | `database/sql` (1 connection) + SQLite WAL |
-| memory store | proxy goroutines, event loop | same | `sync.RWMutex` |
-| recon findings | provider goroutines | engine | `sync.Mutex` + `WaitGroup` |
-| recon cache | engine | engine, UI | `sync.RWMutex` |
-| intercept service | event loop (`SetInterceptService`) | every proxy goroutine | `atomic.Pointer[interceptHolder]` (was unprotected: a data race, fixed) |
+### Shared data and its protection
 
-## ELI-Professional
+| Data | Protection |
+|---|---|
+| UI state | Only one goroutine touches it |
+| Scope matcher, intercept rules, hooks, options | `atomic.Pointer` to an immutable value |
+| Scope rule list | Mutex |
+| Paused flows | `sync.Map` of channels |
+| Certificate cache | Mutex |
+| Event bus subscribers | `RWMutex`; one bounded queue each |
+| Site map, logger | `RWMutex` |
+| Memory store | `RWMutex` |
+| Recon cache | `RWMutex`, with a second check before deleting |
+| SQLite | One connection in the process; WAL between processes |
+| Shutdown signal | A channel closed once, through `sync.Once` |
 
-### Pattern 1: confinement plus message passing (the UI)
+## In depth
 
-"Do not communicate by sharing memory; share memory by communicating."
-The proxy never touches UI state. It calls `program.Send(msg)`, which
-puts the message on Bubble Tea's internal channel; the event loop applies
-it in `Update`. No locks are needed in any UI code because only one
-goroutine ever runs it.
+### Pattern 1: one owner, and messages
 
-The weak spot is **what the message carries**. `FlowStarted` and
-`FlowCompleted` carry a `*model.Flow` pointer. After `FlowCompleted`, the
-handler does not touch the flow again, so the UI owning it from then on
-is safe (ownership transfer). `FlowStarted` is sent early and the handler
-keeps mutating the flow (state, response, duration); if any pane ever
-starts reading `FlowStarted` flows, that becomes a race. Sending a copy
-(`f := *flow; Send(FlowStarted{&f})`) or only the ID removes the hazard.
-`InterceptionRequired` already sends only the ID, and the UI re-reads the
-flow from the store.
+The UI needs no locks because only one goroutine touches its state. Everything
+else sends it messages.
 
-### Pattern 2: copy-on-write with an atomic pointer (scope)
+What matters is **what a message contains**. If an event carried a pointer to a
+flow the proxy is still changing, two goroutines would share it. The proxy did
+exactly that at first, and it was safe only by luck: nobody read those events.
+Now every event carries `flow.Snapshot()`, a copy. The store gets its own copy
+too, because a paused flow keeps changing after it is saved.
 
-Readers do one atomic load and then read an immutable `Matcher`. Writers
-build a new `Matcher` from a copy of the rules and `Store` it. This is
-read-copy-update (RCU). The proxy's hot path is lock-free and can never
-observe a half-updated rule list. Chapter 5 has the code.
+### Pattern 2: replace instead of modify
 
-### Pattern 3: a channel as a one-shot "future" (intercept)
+Data that is read on every request but rarely changed is never modified in
+place. A change builds a new value and publishes it with `atomic.Pointer.Store`.
+Readers call `Load` once and work with what they got.
 
-Each paused request creates `ch := make(chan InterceptResult, 1)` and
-publishes it in a `sync.Map` under its flow ID. The `select` with a
-5-minute `time.After` is a wait-with-deadline. Buffer size 1 guarantees
-the UI's send never blocks. Chapter 4 has the details.
+This is used for the scope matcher, intercept rules, hooks and proxy options.
+Readers never wait, and they never see a half-finished change. The one rule:
+**nobody may modify a value after publishing it.**
 
-(`time.After` in a `select` allocates a timer that, before Go 1.23, was
-not garbage-collected until it fired, so many short-lived intercepts held
-timers for 5 minutes each. Since Go 1.23 unreferenced timers are
-collectable, so on this Go version it is fine. `time.NewTimer` + `Stop`
-is the explicit form.)
+### Pattern 3: a channel as a promise
 
-### Pattern 4: fan-out / fan-in with a WaitGroup (recon)
+A paused request creates a channel with room for one decision, stores it under
+the flow ID, and waits with `select` for the decision, the client, the shutdown
+signal or a timer. Chapter 4 has the details.
+
+### Pattern 4: publish without waiting
 
 ```go
-for _, pm := range providers {
-    wg.Add(1)
-    go func(meta ProviderMetadata) {
-        defer wg.Done()
-        ctx, cancel := context.WithTimeout(ctx, timeout); defer cancel()
-        findings, err := meta.Provider.Run(ctx, target)
-        mu.Lock(); statuses = append(...); findings... ; mu.Unlock()
-    }(pm)
+select {
+case s.ch <- e:
+default:
+    s.dropped.Add(1)
 }
-go func() { wg.Wait(); close(doneCh) }()
-select { case <-doneCh: case <-ctx.Done(): return ctx.Err() }
 ```
 
-The extra goroutine that waits and closes `doneCh` lets the engine wait
-for "all done **or** cancelled" in one `select`, which `wg.Wait()` alone
-cannot do. The cost: on cancellation, provider goroutines are abandoned,
-not joined (see chapter 8 for why that can leak).
+What should happen when a consumer is too slow? There are three choices: wait,
+use unlimited memory, or lose something. For a proxy, waiting would slow down
+your browser, and unlimited memory ends in a crash. So the bus loses the event,
+and counts it.
 
-### The data race we found, how we proved it, and the fix
+That is acceptable because the database is the real record: a flow is saved
+*before* its event is published. A lost event means a missing row on the screen,
+not missing data. The queues are large (16,384 for the engine, 8,192 for the
+UI), so it takes a long stall.
+
+### Pattern 5: wait for everyone, or give up
+
+Recon starts one goroutine per tool. `WaitGroup.Wait()` cannot be combined with
+a timeout, so one more goroutine turns it into a channel:
 
 ```go
-// UI goroutine, on 'I':
-func (p *Proxy) SetInterceptService(svc intercept.Service) { p.interceptSvc = svc }
-
-// every proxy goroutine, on every request:
-if p.interceptSvc != nil && p.interceptSvc.Evaluate(flow) { ... }
+go func() { wg.Wait(); close(doneCh) }()
+select {
+case <-doneCh:
+case <-ctx.Done():
+    return ctx.Err()
+}
 ```
 
-A plain interface field written by one goroutine and read by others with
-no happens-before relation. Go's memory model says the program's
-behaviour is then undefined; in practice an interface value is two words
-(type pointer + data pointer), so a reader can see a **torn** value (new
-type, old data) and crash.
+If the run is canceled, the providers are not waited for. They end by
+themselves, because `exec.CommandContext` kills their programs.
 
-`go test -race ./...` passes on the repo because no test toggles intercept
-while requests are in flight. A five-line test that does exactly that
-(run 20 requests through the proxy while another goroutine calls
-`SetInterceptService` in a loop) makes the race detector report:
+### The data race we found
 
-```text
-WARNING: DATA RACE
-Read at ... by goroutine 29:   proxy.(*Proxy).handleHTTP()  proxy.go:131   (line numbers before the fix)
-Previous write ... by goroutine 26: proxy.(*Proxy).SetInterceptService()  proxy.go:75
-```
+Switching interception on used to assign an ordinary field while request
+goroutines were reading it. Go makes no promise about what a reader sees then.
+An interface value consists of two words, so a reader could get the type of the
+new value with the data of the old one.
 
-**Lesson worth saying in an interview:** the race detector only finds
-races that your tests *execute*. A test suite that is race-clean is not
-proof of a race-free program; you need tests that drive the concurrent
-paths deliberately.
+`go test -race` had always passed, because no test switched interception
+*during* traffic. A small test that did so failed immediately. The field became
+an `atomic.Pointer`, and the test stayed as
+`TestSetInterceptServiceDuringTraffic`.
 
-**Fix (done):** the field is now `atomic.Pointer[interceptHolder]`, where
-`interceptHolder` is a one-field struct wrapping the `intercept.Service`
-interface (`atomic.Pointer` needs a concrete type). Requests call
-`shouldIntercept`, which does one `Load()`. Same pattern as scope, so the
-two shared configs are now consistent. The probe became a permanent test,
-`TestSetInterceptServiceDuringTraffic`, which is clean under `-race`.
+**The lesson:** the race detector finds only races that actually happen while
+the tests run. A clean result says nothing about code paths no test exercises
+concurrently.
 
-The same goes for `SetCA` and `SetProgram`: they are only called before
-the server starts, so they happen-before every request (the `go`
-statement that starts the listener creates the edge). Safe, but only by
-call order, which is worth a comment.
+### Check, then act
 
-### SQLite and `database/sql`
+The Recon cache once read an entry under the read lock, saw that it had expired,
+released the lock, took the write lock, and deleted it. In the gap, another
+goroutine could have stored a fresh result, which was then lost. The fix is to
+check again under the write lock. An `RWMutex` cannot be upgraded, so this
+pattern comes up often.
 
-`*sql.DB` is safe for concurrent use; `SetMaxOpenConns(1)` makes callers
-queue for the single connection. The proxy goroutines and the UI
-therefore serialise on database access. Because a `SaveFlow` happens on
-every request **on the request's goroutine**, a slow disk directly adds
-latency to proxied requests, and a long `ListFlows` (all bodies, chapter
-6) blocks every in-flight request's save until it finishes. A
-single-writer goroutine with a buffered channel of flows would decouple
-them.
+### The database
 
-### Blocking calls on the UI goroutine
+`SetMaxOpenConns(1)` puts all database calls of the process in one queue.
+Because a flow is saved on the goroutine of its request, a slow disk or a long
+query delays the browser a little. A separate writer goroutine would decouple
+the two, at the price of losing the last flows in a crash. For now, simplicity
+won.
 
-Bubble Tea redraws only between `Update` calls, so anything slow inside
-`Update` freezes the screen. Things currently done synchronously in
-`Update`:
+### Shutting down
 
-- `store.GetFlow` on each intercepted flow, `store.ClearFlows` on wipe,
-  `scopeMgr.AddRule` (an SQLite write), project JSON reads/writes.
-- `ListFlows` when a new History pane opens (reads every body).
+1. `Proxy.Close` closes `stopCh`. Every paused request wakes up and answers its
+   client. HTTP/2 connections are closed.
+2. `Server.Shutdown` waits up to five seconds for ordinary requests.
+3. The bridge stops.
+4. The engine stops its consumer, lets the scanner finish its queue, and closes
+   the bus.
+5. The store is closed last.
 
-All are fast on a small database; the recon run and the replay already
-moved to Cmds after a real freeze (`f6af54e`: "keep recon input off the
-synchronous command path"; `TestAppReconTypingDoesNotBlock`).
-
-### Shutdown
-
-`main` uses `signal.NotifyContext` for SIGINT/SIGTERM and passes the
-context to Bubble Tea. When the UI exits, `server.Shutdown` gets 5
-seconds. `Shutdown` does **not** wait for hijacked connections (tunnels
-and MITM loops), and parked intercept goroutines are not woken; the
-process simply exits. Acceptable for a desktop tool; for a service you
-would track hijacked connections and close them.
+The order matters: whoever produces work stops before whoever consumes it.
+Hijacked connections, meaning tunnels and HTTP/1.1 inside TLS, are not waited
+for. They end with the process, which is fine for a desktop tool. A server
+would have to track them.

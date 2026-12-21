@@ -24,4 +24,4 @@ Ouroboros captures **passive** traffic, meaning whatever the browser sent. Activ
 4. `triage_summary` and `triage` surface anomalies in the new traffic.
 5. Prove with `export_curl` → a modified replay → `compare_flows`.
 
-Ouroboros's Recon tab can run subfinder, gau, waybackurls, whatweb and searchsploit directly against a target the user enters.
+Ouroboros's Recon view (`:recon`) can run subfinder, gau, waybackurls, whatweb and searchsploit directly against a target the user enters.

@@ -1,351 +1,270 @@
 # 11. Interview questions, with answers
 
-How to use this: cover the answer, say yours out loud, then compare.
-Each answer gives the **short** version (what to say first) and the
-**deep** version (when they ask "why?" or "how exactly?").
+Cover the answer, say yours aloud, then compare. Start with **Easy** for a first
+sentence, use **Medium** to practice tracing, and **In depth** for follow-ups.
 
----
+## Easy
 
-## A. About the project
+- **What is a proxy?** A go-between. It takes a request on one side and passes
+  it on. Ouroboros also keeps a record.
+- **Why keep a record?** To examine traffic later, or repeat it with a change.
+- **What does it mean to pause a request?** It waits for your decision. The wait
+  must end on its own if nobody decides.
 
-**Q1. Tell me about Ouroboros in 30 seconds.**
-Short: A terminal-first intercepting proxy for web security testing,
-written in Go. It captures HTTP and HTTPS through its own certificate
-authority, lets you pause and edit live requests, replay them, and keeps a
-scope of authorised targets enforced at the points that matter. Traffic is
-stored locally in SQLite, and any LLM agent can triage it through a
-built-in MCP server that reads the database, so nothing in the UI waits
-on a model.
-Deep: Bubble Tea UI with a tiling pane manager, a copy-on-write scope
-matcher shared lock-free with the proxy, a recon pipeline over five
-external tools with partial-failure reporting.
+## Medium
 
-**Q2. Why build this when Burp and Caido exist?**
-To learn the protocols end to end (proxying, CONNECT, TLS, certificates)
-by building them; to have a keyboard-only tool that runs over SSH; and to
-explore a different AI integration: an agent reading a local database
-through read-only MCP tools instead of AI buttons in the UI.
+| Question | Work through this example |
+|---|---|
+| Why separate delivery from recording? | Six bytes are sent, and the record may hold four. The receiver still needs all six. Test both numbers in one exchange. |
+| Why does a paused request need its own identity? | A and B are paused. A decision for A must not release B. If A is gone, a late decision for it must do nothing. |
+| Why save before announcing? | If the announcement is lost, the data is still there. The other way round, the UI could show something that was never saved. |
+| Is "in scope" the same as "allowed"? | No. Scope is your note about a permission. It controls what the tool opens and sends, not what the law or the contract says. |
+
+## In depth
+
+### A. About the project
+
+**Q1. Describe Ouroboros in 30 seconds.**
+It is an intercepting proxy for web security testing that runs in the terminal,
+written in Go. It opens HTTPS with its own certificate authority, records
+traffic in SQLite, and lets you pause, edit and replay requests. The scope
+decides what is decrypted. AI agents can query the recording through a separate
+read-only server.
+
+**Q2. Why build it when Burp and Caido exist?**
+To understand the protocols by implementing them, to have a tool that works
+over SSH with only a keyboard, and to try a different way of using AI: an agent
+that reads a database instead of a button in the UI.
 
 **Q3. What are you proudest of?**
-Pick one and tell it as a story: scope deciding what gets decrypted
-(security by default in the hot path); the copy-on-write matcher; or
-finding and proving the two regressions from the workspace refactor
-(chapter 10) and what they taught me about test coverage.
+Pick one and tell it as a story. Good candidates: the scope check in the hot
+path (chapter 5), one pipeline for all protocols (chapter 2), or a bug you
+proved and fixed (chapter 10).
 
 **Q4. What would you do differently?**
-Write the message-delivery tests before the big UI refactor (two
-regressions slipped through), stream bodies instead of buffering,
-make every shared config an atomic pointer from day one, and keep one
-source of truth for the skill files.
+Three things. I would build one request pipeline from the start; two copies
+drifted apart and caused bugs. I would test the delivery of results before a
+large refactoring. And I would use realistic test data early: compressed bodies,
+endless streams and real tool output.
 
----
+### B. HTTP and proxying
 
-## B. HTTP and proxying
+**Q5. How does a browser use a proxy?**
+*Short:* for HTTP it sends the whole URL in the request line. For HTTPS it sends
+`CONNECT host:443` and speaks TLS through the tunnel.
+*Deep:* the proxy builds a new request, removes hop-by-hop headers including
+those named in `Connection`, and forwards it. After a CONNECT it either copies
+bytes blindly or ends the TLS connection itself.
 
-**Q5. How does a browser use an HTTP proxy?**
-Short: for plain HTTP it sends the absolute URL in the request line
-(`GET http://host/path`); for HTTPS it sends `CONNECT host:443` and then
-tunnels TLS through the proxy.
-Deep: the proxy builds a fresh upstream request, strips hop-by-hop
-headers (`Connection`, `Keep-Alive`, `Proxy-*`, `TE`, `Trailer`,
-`Transfer-Encoding`, `Upgrade`; strictly also any header *named in*
-`Connection`, which Ouroboros does not do yet), and forwards. For CONNECT it dials the target, replies `200 Connection
-Established`, and copies bytes both ways.
+**Q6. What are hop-by-hop headers?**
+Headers that describe a single connection, such as `Connection` or
+`Transfer-Encoding`. The next hop is another connection, so they must be
+removed. Forwarding `Proxy-Authorization` would even give away the proxy's
+password.
 
-**Q6. What are hop-by-hop headers and why remove them?**
-They describe a single connection, not the message (keep-alive, chunked
-framing, proxy credentials, upgrades). The next hop is a different
-connection, so forwarding them is wrong and can be a security issue
-(forwarding `Proxy-Authorization` leaks credentials upstream).
+**Q7. What does `Hijack` do, and what can go wrong?**
+It hands you the raw connection. You then have to speak HTTP yourself. Bytes the
+server had already read are in a buffer and must be used first. And
+`Server.Shutdown` no longer waits for the connection.
 
-**Q7. What does `Hijack` do and what can go wrong?**
-It takes the raw TCP connection away from `net/http` so you can speak
-your own protocol. Pitfalls: bytes the server already buffered are in the
-returned `bufio.Reader` and must be consumed first (Ouroboros wraps the
-conn in `readBufferedConn` for TLS); after hijacking you must write the
-status line yourself; and `Server.Shutdown` no longer tracks that
-connection.
+**Q8. Why `DisableCompression: true`?**
+Otherwise Go requests gzip and unpacks it silently. The server would see a
+different request, and the recording would differ from what was sent. Ouroboros
+decodes bodies only where someone reads them.
 
-**Q8. Why is `DisableCompression: true` on the transport?**
-Otherwise Go adds `Accept-Encoding: gzip` and transparently decompresses,
-changing both the request you are studying and the stored response. A
-proxy must be transparent; display-time decompression is the UI's job.
+**Q9. How do you limit memory without breaking large transfers?**
+Separate what you keep from what you send. The proxy reads at most 10 MiB plus
+one byte; the extra byte shows whether there is more. Up to 10 MiB go into the
+record. The client gets everything: first the bytes already read, then the rest
+from the socket. The first version of this limit cut off uploads, and I found it
+in review because a return value was ignored everywhere.
 
-**Q9. Why buffer whole bodies? What breaks?**
-It makes capture, editing and response framing simple and exact. It
-breaks streaming (SSE, long-poll, large downloads), raises memory to
-body size, and delays the first byte. WebSockets fail too because
-`Upgrade` is stripped. The fix is tee-streaming with a capped capture
-buffer.
+**Q10. How does the client know where a response ends?**
+By its framing: `Content-Length`, chunks, or a rule that there is no body, as
+for 304. Inside TLS my proxy is the server and must get it right. A wrong length
+either leaves the client waiting or damages the next response on the connection.
+If delivery fails halfway, I break the connection, so a partial body can't look
+complete.
 
-**Q10. How do you frame a response you send back inside a MITM'd
-connection?**
-You are the HTTP/1.1 server, so you must produce valid framing. The
-upstream may have been chunked or had no length; since the body is fully
-read, set `Content-Length` to its exact size, remove `Transfer-Encoding`,
-force `HTTP/1.1`. A wrong length either hangs the client or corrupts the
-next response on that keep-alive connection. There is a test with an
-upstream that flushes before writing the body.
+**Q11. How do you proxy a stream that never ends?**
+Don't wait for the end. The proxy recognizes such responses by content type,
+such as `text/event-stream`, and flushes every piece immediately. It records the
+first 10 MiB on the side. It cannot pause them or run rules on the body, because
+both need the complete body.
 
----
+**Q12. How do WebSockets work through the proxy?**
+They start as an HTTP request with an `Upgrade` header. The proxy does the
+handshake upstream and then copies frames in both directions, recording each. It
+removes the header that offers compression; otherwise the recording would be
+unreadable.
 
-## C. TLS and certificates
+### C. TLS and certificates
 
-**Q11. Explain how HTTPS interception works.**
-Short: install your own CA in the client's trust store; for each host,
-sign a certificate for that name on the fly; terminate the client's TLS
-with it; open a separate, verified TLS connection to the real server.
-Deep: the hostname comes from SNI in the ClientHello (`GetCertificate`
-callback), falling back to the CONNECT host; it goes in the SAN
-(`DNSNames`, or `IPAddresses` for IPs), not the CN. Leafs are cached per
-host. The chain sent includes the CA.
+**Q13. How does HTTPS interception work?**
+*Short:* the client trusts my CA. For each host, the proxy signs a matching
+certificate, ends the client's TLS connection, and opens its own verified one to
+the server.
+*Deep:* the name comes from SNI and goes into the SAN field. Certificates are
+cached in an LRU keyed by CA and host. ALPN decides between HTTP/1.1 and HTTP/2.
 
-**Q12. Why ECDSA P-256 and not RSA?**
-Leaf certs are generated on the request path; P-256 key generation is
-sub-millisecond, while RSA-2048 is far slower, and P-256 is universally
-supported.
+**Q14. Why ECDSA P-256 instead of RSA?**
+Keys are made while a browser waits. P-256 keys are very quick to create, RSA
+keys are not. All clients support both.
 
-**Q13. What does `MaxPathLen: 0` do?**
-With `IsCA` and basic constraints, it allows this CA to sign only
-end-entity certificates, not intermediate CAs. It limits what a stolen
-key can mint, though a stolen key can still impersonate any site to
-machines that trust it, which is why the key is 0600 and must never be
-shared.
+**Q15. What does `MaxPathLen: 0` do?**
+The CA can sign host certificates, but not other CAs. It limits what a thief can
+build with the key. They could still impersonate any website to machines that
+trust the CA, so the key must stay secret.
 
-**Q14. When does MITM fail even with the CA installed?**
-Certificate pinning (most mobile apps), browsers with their own stores
-(Firefox, Chromium's NSS on Linux), preloaded pins, mutual TLS (the
-proxy has no client cert), and protocols the proxy does not speak (HTTP/2
-only clients, QUIC/HTTP3 over UDP bypasses a TCP proxy entirely).
+**Q16. When does interception fail although the CA is installed?**
+With certificate pinning, with browsers that use their own trust store, when a
+server demands a client certificate, and with HTTP/3, which runs over UDP and
+bypasses the proxy.
 
-**Q15. What happened to the CA when you renamed the project?**
-The config directory moved, which would have generated a new CA and broken
-trust in every browser. The loader prefers the legacy CA and copies it to
-the new path; there is a test with a temporary `HOME`.
+**Q17. What if the CA file is damaged?**
+Ouroboros reports an error and stops decrypting. Creating a new CA would seem
+helpful, but would break every client that trusts the old one, with no visible
+reason.
 
----
+### D. Concurrency
 
-## D. Concurrency (Go)
+**Q18. How does the proxy talk to the UI without locks?**
+It publishes events on a bus. A bridge passes them to the UI, whose state belongs
+to one goroutine. Events contain copies, so nothing is shared.
 
-**Q16. How does the proxy talk to the UI without locks?**
-The UI is confined to Bubble Tea's event loop; the proxy only calls
-`program.Send(msg)`. Messages either carry an ID (the UI re-reads from the
-store) or a pointer the proxy no longer touches (ownership transfer after
-`FlowCompleted`).
+**Q19. What if the UI is too slow?**
+Each subscriber has a limited queue. If it is full, the event is dropped and
+counted. The proxy never waits. No data is lost, because the flow was saved
+before the event was sent.
 
-**Q17. How do you pause an HTTP request until a human decides?**
-The handler goroutine creates a buffered channel of size 1, stores it in a
-`sync.Map` by flow ID, notifies the UI, and `select`s on the channel and a
-5-minute timer. The UI sends `forward` (with optional edits) or `drop`.
-Buffer 1 means the UI's send never blocks even if the handler timed out.
-I would add `r.Context().Done()` to the select so a closed tab frees the
-goroutine.
+**Q20. How do you pause a request until a person decides?**
+The goroutine creates a channel with room for one message, stores it under the
+flow ID, announces the pause, and waits with `select` for a decision, the
+client's disconnect, shutdown, or five minutes. The channel is stored *before*
+the announcement, so a quick decision isn't lost. Extra decisions are ignored.
 
-**Q18. How is scope shared between hundreds of request goroutines and
-the UI?**
-Copy-on-write: the rules compile into an immutable `Matcher`, published
-with `atomic.Pointer.Store`. Readers `Load` once and never lock; writers
-build a new matcher outside the lock and swap. In-flight requests finish
-on the old snapshot.
+**Q21. How is the scope shared by hundreds of goroutines?**
+The rules are compiled into an immutable matcher behind an `atomic.Pointer`.
+Readers load it without a lock. A change builds a new matcher and swaps it in.
 
-**Q19. Tell me about a data race in your code.**
-`SetInterceptService` assigned an interface field from the UI goroutine
-while every request read it. The suite was race-clean because no test
-toggled intercept during traffic; a five-line test that does makes
-`-race` fire. Interface values are two words, so torn reads can crash.
-Fix: `atomic.Pointer` around a holder struct, plus a permanent
-race-detector test that toggles during traffic. Lesson: the race detector only sees executed
-interleavings.
+**Q22. Tell me about a data race in your code.**
+Switching interception replaced an ordinary field while requests were reading
+it. The race detector had always passed, because no test did both at the same
+time. I wrote one that did, it failed, and an atomic pointer fixed it. The race
+detector only sees what actually happens during the tests.
 
-**Q20. How does the recon engine wait for "all providers done or
-cancelled"?**
-`WaitGroup` for completion, plus a goroutine that does `wg.Wait()` and
-closes a `done` channel, so the caller can `select` on `done` and
-`ctx.Done()`. Each provider has its own `context.WithTimeout`, and the
-command runner uses `exec.CommandContext` so timeouts kill processes.
+**Q23. How do you wait for several goroutines or a timeout?**
+`WaitGroup.Wait` can't be used in a `select`. So one more goroutine waits and
+then closes a channel, and `select` watches that channel and `ctx.Done()`.
 
-**Q21. What is wrong with a shared, long-lived progress channel?**
-Lifecycles. Closing it at the end of a run made the next run panic
-(fixed); reading it with a one-shot Cmd that is not re-armed lets it fill
-and block the engine on the fourth run (fixed by re-arming the listener
-and making sends non-blocking). A per-run channel closed
-by the producer, or a non-blocking send, removes both classes of bug.
+**Q24. Why only one SQLite connection?**
+SQLite allows one writer at a time, and several would only fight over the lock.
+The price is that a slow query delays the next save. Other processes read at the
+same time thanks to WAL.
 
-**Q22. Why `SetMaxOpenConns(1)` for SQLite?**
-SQLite permits one writer; a pool would just produce `SQLITE_BUSY`.
-One connection serialises access in-process; WAL lets *other processes*
-(the agent's `sqlite3`) read concurrently. Cost: a slow query delays every
-request's save, since saves run on request goroutines.
+### E. Scope and storage
 
----
+**Q25. How are scope rules matched?**
+Each rule becomes one anchored regular expression. They are sorted by priority,
+with exclude first on a tie. The first match decides. No match means "unknown",
+which doesn't count as permission.
 
-## E. Data, scope and storage
+**Q26. Is it safe to accept regular expressions from users?**
+In Go, yes, as far as time is concerned: its engine takes linear time. What
+remains is correctness. Invalid expressions are rejected when entered. If one
+turns up in the database anyway, nothing is in scope until it is fixed.
 
-**Q23. How do you match scope rules?**
-Each rule (host/path/url × literal/wildcard/regex) compiles to one
-anchored regexp, `^(?i:...)$` for hosts. Sort by priority descending,
-exclude before include on ties, then age. First match decides; no match
-is "unknown", which is not allowed. `*.x.com` also matches `x.com`.
+**Q27. Why ULIDs?**
+They can be made anywhere without asking the database, and they sort by time.
+That gives chronological order, cheap index inserts, and paging by key.
 
-**Q24. Is it safe to accept regexes from users in the hot path?**
-In Go, yes for time: `regexp` is RE2, linear in input, no catastrophic
-backtracking. The remaining risk is correctness: an invalid regex makes
-`rebuild` keep the old matcher silently, so it should be rejected at
-input time.
+**Q28. Why WAL and `synchronous=NORMAL`?**
+WAL lets the MCP server read while the proxy writes. `NORMAL` syncs at
+checkpoints only. A power cut can cost the last flows but can't corrupt the
+database. For recorded traffic that's a fair trade.
 
-**Q25. Why ULIDs?**
-Generated without coordination in any goroutine, time-sortable (index
-inserts append, `ORDER BY id` ≈ capture order), 128 bits so collisions
-are negligible. The UI shows the last 8 chars, the random part.
+**Q29. Why an upsert instead of `INSERT OR REPLACE`?**
+`REPLACE` deletes the row first. That would delete the bodies through the foreign
+key, and could change the row number the search index refers to.
 
-**Q26. Why WAL mode and `synchronous=NORMAL`?**
-WAL lets readers and the writer proceed concurrently and is needed for
-the agent reading live. `NORMAL` in WAL mode fsyncs at checkpoints, not
-every commit: much faster, may lose the last transactions on power loss,
-never corrupts. Right for captured traffic.
+**Q30. How fast is it?**
+I have no benchmarks, so I won't quote numbers. I would measure the added
+latency per request (median and 99th percentile) against a local server, the TLS
+handshake with a cold and a warm certificate cache, memory with many large
+bodies, and the time to save a flow. I'd look first at bodies being collected
+before they are passed on, and at saving on the request's own goroutine.
 
-**Q27. How do migrations work?**
-A `schema_migrations` table and an ordered list of SQL scripts; each
-newer version runs in its own transaction with its version row.
-Idempotent; transactional DDL means no half-applied schema.
+### F. Design, testing, security
 
-**Q28. Where is scope enforced and where not?**
-Enforced: HTTPS decryption, Repeater, Recon (with confirmation).
-Display only: the History badge and filter. Not enforced: plain HTTP is
-always proxied and recorded, and an edited intercepted MITM request can
-switch hosts without a re-check. I would close the last one.
+**Q31. How is it tested?**
+355 test functions, run with the race detector in CI. The proxy is tested end to
+end with local servers. The store runs on real files. The filter language is
+checked by comparing two implementations on random queries. The UI is tested by
+sending it messages and looking at the result. The MCP server is tested through
+a real MCP client.
 
----
+**Q32. Why is there no AI in the UI?**
+Model calls are slow, can fail, and need keys. In a separate process they can't
+affect the proxy, and any agent can be used.
 
-## F. Design, testing, security
+**Q33. What is dangerous about letting an AI read captured traffic?**
+The traffic is written by strangers. A page can contain instructions meant for
+the agent. So the agent gets narrow tools instead of a shell: bound SQL
+parameters, a connection that rejects writes, limited output, no network, and
+hidden credential headers. It is not perfect. URLs and bodies are not redacted,
+and I can't control what other tools the agent has.
 
-**Q29. How is the code tested?**
-135 test functions across 13 packages, all passing with `-race`. The proxy is
-tested end to end with `httptest` servers (plain, intercept forward/drop,
-MITM framing with a generated CA); the store against a temp SQLite file
-(CRUD, concurrency, reopen, migration idempotence); scope with table-like
-matcher tests; recon with fake command runners; the UI by feeding
-key messages to the model and inspecting state; the MCP server through a
-real MCP client over in-memory transports against a fixture written by
-the production store. Gaps that let real bugs through were result delivery in the UI and
-concurrent config changes; both now have tests. Still missing: one
-contract test for both `Store` implementations.
+**Q34. You start external programs. Is that safe?**
+Arguments are passed as a list and never through a shell. That isn't quite
+enough: a target that starts with `-` would be read as an option, so it is
+rejected. The same applies to technology names, which come from the scanned
+server.
 
-**Q30. How fast is it? How would you measure?**
-There are no benchmarks in the repo; I would not quote numbers I have
-not measured. I would measure added latency per request (proxy vs direct,
-p50/p99) with a local upstream and a load generator, MITM handshake cost
-with and without a warm cert cache, memory per in-flight request with
-large bodies, and SQLite save time under load. The obvious hot spots
-are full buffering and the synchronous `SaveFlow` per request.
+**Q35. How do you protect the terminal from response data?**
+Everything from the network is cleaned before drawing, including headers and
+error messages. Control characters are replaced, binary data becomes a hex dump,
+and unpacking stops at a limit.
 
-**Q31. Why is AI not inside the TUI?**
-A model call is slow, can fail, needs keys, and would block or complicate
-the UI. Moving it to an agent that reads the database, first through a
-skill and now through `ouroboros mcp`, decouples everything: the proxy
-works offline, and any agent can be used. The contract is the schema
-(for the skill) or the typed tool schemas (for MCP).
+**Q36. What is missing for use by a team?**
+Encryption of the database, limits on how long data is kept, separate CAs per
+engagement, user accounts, and a server that tracks its hijacked connections
+during shutdown.
 
-**Q32. What is the threat model of letting an LLM read captured traffic?**
-The traffic is attacker-controlled: a page can contain instructions
-aimed at the agent (prompt injection). If the agent's tools build SQL by
-string interpolation, as `query.sh` does, injected text can become SQL.
-Mitigations, all implemented in the MCP server:
-- a `query_only` connection;
-- bound parameters with escaped `LIKE` wildcards;
-- unique-prefix ID resolution;
-- bounded output;
-- credentials redacted by default;
-- no network access;
-- instructions that tell the agent captured content is untrusted data.
+**Q37. You run other people's extension code in the proxy. How?**
+In Starlark, a small language that can only use what the host provides. There
+are no files, no network and no clock. Steps and time are limited. If a script
+fails, its changes are undone and the traffic continues.
 
-Be honest about the limit: the model can still ask for credentials
-(`include_credentials`), so redaction is a default, not a boundary
-(chapter 13).
+### G. The MCP server
 
-**Q33. Why `os/exec` without a shell for recon, and is that enough?**
-argv slices mean no shell metacharacter injection. Not enough on its own:
-a target starting with `-` becomes an option to the tool. Validate the
-target as a hostname and use `--` where supported.
+**Q38. What is MCP, and why not stay with the script?**
+MCP is an open standard that lets AI applications use tools and data. The script
+needed a shell, so the agent could run anything. The server offers 15 read-only
+tools with defined inputs and works with every MCP client. And the security
+rules are in Go code that I can test.
 
-**Q34. How does the UI avoid being corrupted by response bodies?**
-Gzip is decoded for display, the preview is capped at 4 KB, binary
-content becomes a hex dump, invalid UTF-8 is rejected, and control
-characters are replaced, including C1 controls and lone CRs. Every
-network field is sanitised: headers, URL, method, version, errors and
-Repeater output. Gzip decompression for the preview stops at 64 KiB
-(chapter 10, round 2).
+**Q39. How do you stop the agent from changing or leaking data?**
+The connection is `query_only`, and a test tries a `DELETE`. The server sends
+nothing over the network. Credential headers are hidden, and only the person who
+starts the server can allow them, with `--allow-credentials`. The model can't
+switch that on itself.
 
-**Q35. What would make this production-grade for a team?**
-Bind to localhost by default, streaming bodies with caps, HTTP/2 and
-WebSocket support, retention and encryption at rest for the database,
-per-engagement CAs, a contract-tested `Store`, structured logging to a
-file (never to the TUI's terminal), and the remaining issues listed in
-chapter 10.
+**Q40. Bound parameters prevent SQL injection. Is anything left?**
+Yes: `%` and `_` keep their special meaning in `LIKE`, even in a bound value. A
+search for `%` would match everything. They are escaped, and a test checks it.
 
-## G. The MCP server (chapter 13)
+**Q41. Why `query_only` and not `mode=ro`?**
+In WAL mode, readers need a shared-memory file. A read-only connection can't
+create it, so reading may fail. `query_only` opens normally and rejects writes.
+The server also checks that the file exists, because SQLite would otherwise
+create an empty one.
 
-**Q36. What is MCP and why did you move from a skill to an MCP server?**
-Short: MCP is an open protocol (JSON-RPC over stdio or HTTP) that lets
-LLM apps call tools, read resources and use prompts from a server. A
-skill only works in agents that support skills and give the model a
-shell. An MCP server works in any client, gives the model 13 typed tools
-instead of a shell, and moves the security controls into Go code I can
-test.
-Deep: `ouroboros mcp` uses the official Go SDK. It exposes 13 read-only
-tools in five layers, 11 Markdown resources and 3 prompts. Input and
-output schemas are inferred from Go structs, arguments are validated
-before the handler runs, and errors come back as `isError` results so
-the model can correct itself.
+**Q42. Why must the server never print to standard output?**
+Because that *is* the protocol stream. One log line would break the connection.
+Logs go to standard error or nowhere.
 
-**Q37. How do you stop the agent from modifying or exfiltrating data?**
-- **Modifying:** the connection is `query_only` (a test runs a `DELETE`
-  and expects it to fail), and every value is bound.
-- **Network:** the server never sends traffic. `export_curl` builds a
-  command for the human to run.
-- **Credentials:** redacted by default. In curl they become
-  `$OUROBOROS_*` variables.
-- **Output size:** paged and capped (50/500 rows, 16 KiB/1 MiB bodies,
-  5,000 flows scanned).
-
-The rest depends on the client: if it also gives the model a shell, my
-server can't prevent the model from using it.
-
-**Q38. Bound parameters fix SQL injection. Anything left?**
-Yes. `LIKE` wildcards are interpreted *inside* a bound value, so a search
-for `%` matches every row. I escape `\`, `%` and `_` and add
-`ESCAPE '\'`. There's a test for `%` and `_` as well as classic payloads,
-and another checks that a flow-ID prefix of `%` isn't treated as "any
-flow".
-
-**Q39. Why `query_only` and not `mode=ro`?**
-The database runs in WAL mode. A `mode=ro` connection can't create the
-`-shm` shared-memory file, so reads can fail depending on whether another
-process has it open. `query_only` opens normally but rejects writes. I
-also `os.Stat` the path first, because opening read-write would silently
-create an empty database.
-
-**Q40. Why must an MCP stdio server never print to stdout?**
-Because stdout *is* the protocol stream. One log line corrupts the
-JSON-RPC framing. Logs go to stderr (or are discarded), and the smoke
-test checked that every stdout line parsed as JSON.
-
-**Q41. How did you test it?**
-- **Fixture:** written with the production `SQLiteStore`, so the schema
-  can't drift.
-- **Calls:** a real MCP client over `NewInMemoryTransports`, decoding
-  `structuredContent`. That covers schema inference, validation, SQL,
-  marshalling and error mapping in one path.
-- **Specific tests:** flat schemas, injection payloads, redaction (the
-  raw secret must not appear anywhere in the result), shell quoting,
-  rune-safe body paging, and diff offsets.
-- **Smoke test:** the built binary over real stdio.
-
-**Q42. What would you add next?**
-- A server-side `--allow-credentials` flag, so redaction becomes a
-  boundary.
-- A drift test between `SKILL.md` and the MCP methodology documents.
-- Streamable HTTP transport with authentication for team use.
-- A session with a real client.
-- A tool that writes analyses back. That would need a separate,
-  explicitly enabled write path, never the read-only connection.
+**Q43. How did you review a large change written by someone else?**
+Commit by commit, with all tests passing at the start. For each fix I asked: "what
+does this change for the bytes on the wire?" That's how I noticed that the new
+memory limit also cut off the data. I wrote a failing test, fixed that part, and
+kept the rest.
