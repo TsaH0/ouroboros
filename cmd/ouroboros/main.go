@@ -109,14 +109,19 @@ func runTUI(core *coreFlags) int {
 	}
 	app.SetProxyAddr(proxyServer.Addr)
 	fmt.Fprintf(os.Stderr, "proxy listening on %s\n", proxyServer.Addr)
+	if w := exposureWarning(proxyServer.Addr); w != "" {
+		fmt.Fprintln(os.Stderr, w)
+	}
 
 	// From here on the TUI owns the terminal: anything else that logs goes
 	// to the runtime log file instead of being drawn over the screen.
 	log.SetOutput(runtimeLog.Writer())
 
 	// Run TUI (blocks until quit).
-	if _, err := p.Run(); err != nil {
+	code := 0
+	if _, err := p.Run(); err != nil && ctx.Err() == nil {
 		fmt.Fprintf(os.Stderr, "tui error: %v\n", err)
+		code = 1
 	}
 
 	// Shutdown proxy and unblock any paused intercepted requests.
@@ -124,5 +129,5 @@ func runTUI(core *coreFlags) int {
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutdownCancel()
 	_ = proxyServer.Shutdown(shutdownCtx)
-	return 0
+	return code
 }

@@ -91,13 +91,6 @@ func (c *certLRU) len() int {
 	return c.ll.Len()
 }
 
-func (c *certLRU) clear() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.ll.Init()
-	c.items = make(map[string]*list.Element, c.maxSize)
-}
-
 var certCache = newCertLRU(maxCertCacheEntries)
 
 func caFingerprint(ca *CACert) string {

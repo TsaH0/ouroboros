@@ -1,21 +1,20 @@
 package repeater
 
 import (
-	"sync/atomic"
-
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"github.com/TsaH0/ouroboros/internal/session"
 	"io"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/TsaH0/ouroboros/internal/model"
 	"github.com/TsaH0/ouroboros/internal/scope"
+	"github.com/TsaH0/ouroboros/internal/session"
 )
 
 // DefaultMaxResponseBytes caps buffered replay responses to avoid OOM.
@@ -154,11 +153,7 @@ func (s *HTTPService) replay(ctx context.Context, flow *model.Flow, edits Edits)
 	}
 	defer resp.Body.Close()
 
-	limit := s.maxRespBytes
-	if limit <= 0 {
-		limit = DefaultMaxResponseBytes
-	}
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, limit))
+	respBody, _, err := s.readBody(resp.Body)
 	if err != nil {
 		return nil, fmt.Errorf("read response body: %w", err)
 	}
@@ -169,6 +164,24 @@ func (s *HTTPService) replay(ctx context.Context, flow *model.Flow, edits Edits)
 		Headers:     cloneHeaders(resp.Header),
 		Body:        respBody,
 	}, nil
+}
+
+func (s *HTTPService) respLimit() int64 {
+	if s.maxRespBytes > 0 {
+		return s.maxRespBytes
+	}
+	return DefaultMaxResponseBytes
+}
+
+// readBody reads at most the response limit and reports whether r held more.
+// The bytes read before an error are returned with it.
+func (s *HTTPService) readBody(r io.Reader) (body []byte, truncated bool, err error) {
+	limit := s.respLimit()
+	body, err = io.ReadAll(io.LimitReader(r, limit+1))
+	if int64(len(body)) > limit {
+		return body[:limit], true, err
+	}
+	return body, false, err
 }
 
 func formatHTTPVersion(major, minor int) string {

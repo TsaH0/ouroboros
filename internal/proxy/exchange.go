@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/TsaH0/ouroboros/internal/model"
 	"github.com/TsaH0/ouroboros/internal/msg"
+	"github.com/TsaH0/ouroboros/internal/scope"
 )
 
 // inbound is one client request, whatever protocol carried it.
@@ -139,7 +141,7 @@ func (p *Proxy) exchange(in *inbound, out sink) bool {
 		reqMsg.Raw = append(append([]byte(nil), in.rawHead...), reqBody...)
 	}
 	flow := &model.Flow{
-		ID:         newULID(),
+		ID:         NewID(),
 		StartTime:  start,
 		ClientAddr: in.clientAddr,
 		Scheme:     in.scheme,
@@ -149,6 +151,9 @@ func (p *Proxy) exchange(in *inbound, out sink) bool {
 		Source:     model.SourceProxy,
 		Protocol:   in.proto,
 		TLS:        in.tls,
+	}
+	if reqTruncated {
+		flow.AddTag(model.TagRequestTruncated)
 	}
 	if p.scope != nil {
 		flow.ScopeStatus = p.scope.Status(&url.URL{Scheme: in.scheme, Host: in.host, Path: target.Path})
@@ -163,14 +168,13 @@ func (p *Proxy) exchange(in *inbound, out sink) bool {
 
 	if p.shouldIntercept(flow) {
 		flow.State = model.FlowIntercepted
-		_ = p.store.SaveFlow(context.Background(), flow)
-		p.publish(msg.InterceptionRequired{FlowID: flow.ID})
-
-		result, reason := p.waitForIntercept(in.ctx, flow.ID)
+		p.saveFlow(flow)
+		result, reason := waitFor(in.ctx, p, &p.interceptCh, flow.ID, InterceptResult{Action: "drop"},
+			msg.InterceptionRequired{FlowID: flow.ID})
 		if result.Action == "drop" {
 			flow.State = model.FlowDropped
 			flow.Error = reason
-			p.finalizeFlow(flow, nil)
+			p.finalizeFlow(flow)
 			if reason == "intercept timeout" {
 				out.writeError(http.StatusGatewayTimeout, "intercept timeout")
 			} else {
@@ -179,7 +183,11 @@ func (p *Proxy) exchange(in *inbound, out sink) bool {
 			return false
 		}
 		if e := result.Edited; e != nil {
-			applyRequestEdits(flow, preq, e)
+			if err := p.applyRequestEdits(flow, preq, e); err != nil {
+				p.failFlow(flow, err.Error())
+				out.writeError(http.StatusForbidden, "edited request refused: "+err.Error())
+				return false
+			}
 		}
 		flow.State = model.FlowPending
 	}
@@ -196,9 +204,7 @@ func (p *Proxy) exchange(in *inbound, out sink) bool {
 	}
 	outReq, err := http.NewRequestWithContext(in.ctx, preq.Method, preq.URL.String(), body)
 	if err != nil {
-		flow.Error = err.Error()
-		flow.State = model.FlowFailed
-		p.finalizeFlow(flow, nil)
+		p.failFlow(flow, err.Error())
 		out.writeError(http.StatusBadGateway, "failed to create upstream request")
 		return false
 	}
@@ -220,9 +226,7 @@ func (p *Proxy) exchange(in *inbound, out sink) bool {
 	}
 	resp, err := rt.RoundTrip(outReq)
 	if err != nil {
-		flow.Error = err.Error()
-		flow.State = model.FlowFailed
-		p.finalizeFlow(flow, nil)
+		p.failFlow(flow, err.Error())
 		out.writeError(http.StatusBadGateway, "upstream request failed")
 		return false
 	}
@@ -230,13 +234,14 @@ func (p *Proxy) exchange(in *inbound, out sink) bool {
 
 	respHead, respTruncated, err := readBodyPrefix(resp.Body, limit)
 	if err != nil {
-		flow.Error = err.Error()
-		flow.State = model.FlowFailed
-		p.finalizeFlow(flow, nil)
+		p.failFlow(flow, err.Error())
 		out.writeError(http.StatusBadGateway, "failed to read upstream response")
 		return false
 	}
 	respBody := captured(respHead, respTruncated, limit)
+	if respTruncated {
+		flow.AddTag(model.TagResponseTruncated)
+	}
 	flow.Response = &model.Message{
 		StatusCode:  resp.StatusCode,
 		HTTPVersion: formatHTTPVersion(resp.ProtoMajor, resp.ProtoMinor),
@@ -251,13 +256,13 @@ func (p *Proxy) exchange(in *inbound, out sink) bool {
 
 	if !respTruncated && p.shouldInterceptResponse(flow) {
 		flow.State = model.FlowIntercepted
-		_ = p.store.SaveFlow(context.Background(), flow)
-		p.publish(msg.ResponseInterceptionRequired{FlowID: flow.ID, Flow: flow})
-		dec, reason := waitFor(p, in.ctx, &p.respCh, flow.ID, responseDecision{Action: "drop"})
+		p.saveFlow(flow)
+		dec, reason := waitFor(in.ctx, p, &p.respCh, flow.ID, responseDecision{Action: "drop"},
+			msg.ResponseInterceptionRequired{FlowID: flow.ID, Flow: flow})
 		if dec.Action == "drop" {
 			flow.State = model.FlowDropped
 			flow.Error = strings.TrimSpace("response dropped " + reason)
-			p.finalizeFlow(flow, nil)
+			p.finalizeFlow(flow)
 			out.writeError(http.StatusBadGateway, "response dropped by intercept")
 			return false
 		}
@@ -275,13 +280,13 @@ func (p *Proxy) exchange(in *inbound, out sink) bool {
 			flow.Response.StatusCode = presp.StatusCode
 			flow.Response.Headers = cloneHeaders(presp.Header)
 			flow.Response.Body = presp.Body
-			addTag(flow, "edited")
+			flow.AddTag(model.TagEdited)
 		}
 	}
 
 	flow.State = model.FlowCompleted
 	flow.Duration = time.Since(start)
-	p.finalizeFlow(flow, nil)
+	p.finalizeFlow(flow)
 
 	h := presp.Header.Clone()
 	removeHopHeaders(h)
@@ -332,20 +337,52 @@ func writeBodyless(out sink, status int, h http.Header) error {
 	return out.writeResponse(status, h, bytes.NewReader(nil), 0)
 }
 
-func applyRequestEdits(flow *model.Flow, preq *Request, e *msg.EditedRequest) {
+// ErrRetarget is returned when an edited URL leaves the authorized scope.
+var ErrRetarget = errors.New("edited URL is out of scope")
+
+// ResolveEditedURL resolves the URL typed for a paused request against the
+// original one. It refuses to move the request out of scope: the new URL must
+// be in scope, unless the original already was not and the host is unchanged.
+// sc may be nil, which disables the scope check.
+func ResolveEditedURL(sc scope.Service, base *url.URL, raw string) (*url.URL, error) {
+	ref, err := url.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("edited URL: %w", err)
+	}
+	u := base.ResolveReference(ref)
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, fmt.Errorf("edited URL %q must be an http or https URL with a host", raw)
+	}
+	if sc != nil && sc.Status(u) != model.ScopeInScope {
+		sameHost := strings.EqualFold(u.Host, base.Host)
+		if !sameHost || sc.Status(base) == model.ScopeInScope {
+			return nil, fmt.Errorf("%w: %s", ErrRetarget, u.Host+u.Path)
+		}
+	}
+	return u, nil
+}
+
+// applyRequestEdits applies the user's edits to the outgoing request and
+// mirrors them in the flow. Nil fields of e are left as captured.
+func (p *Proxy) applyRequestEdits(flow *model.Flow, preq *Request, e *msg.EditedRequest) error {
+	if e.Method == "" && e.URL == "" && e.Headers == nil && e.Body == nil {
+		return nil // reviewed but unchanged: keep the raw capture
+	}
+	if e.URL != "" {
+		u, err := ResolveEditedURL(p.scope, preq.URL, e.URL)
+		if err != nil {
+			return err
+		}
+		preq.URL = u
+		flow.Request.URL = u.String()
+		flow.Scheme, flow.Host = u.Scheme, u.Host
+		if p.scope != nil {
+			flow.ScopeStatus = p.scope.Status(u)
+		}
+	}
 	if e.Method != "" {
 		preq.Method = e.Method
 		flow.Request.Method = e.Method
-	}
-	if e.URL != "" {
-		if u, err := url.Parse(e.URL); err == nil {
-			if u.Host == "" {
-				u.Scheme, u.Host = preq.URL.Scheme, preq.URL.Host
-			}
-			preq.URL = u
-			flow.Request.URL = u.String()
-			flow.Host = u.Host
-		}
 	}
 	if e.Headers != nil {
 		preq.Header = http.Header(e.Headers)
@@ -356,16 +393,8 @@ func applyRequestEdits(flow *model.Flow, preq *Request, e *msg.EditedRequest) {
 		flow.Request.Body = e.Body
 	}
 	flow.Request.Raw = nil
-	addTag(flow, "edited")
-}
-
-func addTag(f *model.Flow, tag string) {
-	for _, t := range f.Tags {
-		if t == tag {
-			return
-		}
-	}
-	f.Tags = append(f.Tags, tag)
+	flow.AddTag(model.TagEdited)
+	return nil
 }
 
 // runRequestHooks applies the request hooks and mirrors any change into the
@@ -381,7 +410,7 @@ func (p *Proxy) runRequestHooks(ctx context.Context, flow *model.Flow, preq *Req
 		snapshot := cloneRequest(preq)
 		if err := safeHook(func() error { return h.OnRequest(ctx, fc, preq) }); err != nil {
 			*preq = *snapshot
-			addTag(flow, "hook-error")
+			flow.AddTag(model.TagHookError)
 			flow.Notes = strings.TrimSpace(flow.Notes + "\n" + h.Name() + ": " + err.Error())
 		}
 	}
@@ -402,7 +431,7 @@ func (p *Proxy) runRequestHooks(ctx context.Context, flow *model.Flow, preq *Req
 	if preq.URL.Host != "" {
 		flow.Host = preq.URL.Host
 	}
-	addTag(flow, "modified")
+	flow.AddTag(model.TagModified)
 }
 
 // runResponseHooks applies the response hooks; it reports whether the body
@@ -418,7 +447,7 @@ func (p *Proxy) runResponseHooks(ctx context.Context, flow *model.Flow, preq *Re
 		snapshot := &Response{StatusCode: presp.StatusCode, Header: presp.Header.Clone(), Body: presp.Body, Truncated: presp.Truncated}
 		if err := safeHook(func() error { return h.OnResponse(ctx, fc, presp) }); err != nil {
 			*presp = *snapshot
-			addTag(flow, "hook-error")
+			flow.AddTag(model.TagHookError)
 			flow.Notes = strings.TrimSpace(flow.Notes + "\n" + h.Name() + ": " + err.Error())
 		}
 	}
@@ -431,7 +460,7 @@ func (p *Proxy) runResponseHooks(ctx context.Context, flow *model.Flow, preq *Re
 	flow.Response.StatusCode = presp.StatusCode
 	flow.Response.Headers = cloneHeaders(presp.Header)
 	flow.Response.Body = presp.Body
-	addTag(flow, "modified")
+	flow.AddTag(model.TagModified)
 	return !bytes.Equal(before.Body, presp.Body)
 }
 

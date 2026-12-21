@@ -426,14 +426,15 @@ func TestColonCommandSaveLoadProject(t *testing.T) {
 	}
 
 	// Clear rules, then load project with :e.
-	sc.ReplaceRules(nil)
+	if err := sc.ReplaceRules(nil); err != nil {
+		t.Fatal(err)
+	}
 	if len(sc.Rules()) != 0 {
 		t.Fatal("expected 0 rules after clear")
 	}
 	app.Update(appKey(":"))
 	app.commandInput.SetValue("e myproject")
-	updated, _ = app.Update(appKey("enter"))
-	app = updated.(*AppModel)
+	app.Update(appKey("enter"))
 	rules := sc.Rules()
 	if len(rules) != 1 || rules[0].Pattern != "test.example.com" {
 		t.Fatalf("rules after :e = %+v", rules)

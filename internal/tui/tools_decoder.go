@@ -169,7 +169,7 @@ func (v *decoderView) output() []byte {
 func showBytes(b []byte, maxLines int) string {
 	s := string(b)
 	if !codec.IsPrintable(b) {
-		s = hexDump(b, 16)
+		s = hexDump(b, 16, previewBodyLimit)
 	}
 	s = sanitizeForTUI(s)
 	lines := strings.Split(s, "\n")

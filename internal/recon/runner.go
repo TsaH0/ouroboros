@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"syscall"
 )
 
 // DefaultCommandRunner is the default implementation of CommandRunner
@@ -27,22 +26,4 @@ func (DefaultCommandRunner) Run(ctx context.Context, name string, args []string)
 		return nil, fmt.Errorf("%s failed: %w", name, err)
 	}
 	return out, nil
-}
-
-// ensureBinary checks if a binary exists in PATH.
-func ensureBinary(name string) error {
-	if _, err := exec.LookPath(name); err != nil {
-		return fmt.Errorf("%s not found in PATH: %w", name, err)
-	}
-	return nil
-}
-
-// signalForKill returns the signal that likely killed the process.
-func signalForKill(err error) bool {
-	if exitErr, ok := err.(*exec.ExitError); ok {
-		if status, ok := exitErr.Sys().(syscall.WaitStatus); ok {
-			return status.Signaled()
-		}
-	}
-	return false
 }

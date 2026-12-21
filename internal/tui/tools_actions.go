@@ -187,10 +187,7 @@ func (m *AppModel) sendToItems() []sendItem {
 		{"i", "Inspector", func(m *AppModel, f *model.Flow) tea.Cmd { return m.openInspector(f) }},
 		{"e", "Edit in $EDITOR → Repeater", func(m *AppModel, f *model.Flow) tea.Cmd { return m.editFlowInEditor(f, editTargetNewTab) }},
 		{"c", "Copy as cURL", func(m *AppModel, f *model.Flow) tea.Cmd {
-			if err := copyToClipboard(buildCurlFromFlow(f)); err != nil {
-				return toast("Clipboard unavailable in this terminal")
-			}
-			return toast("✓ Copied cURL")
+			return toast("%s", copyCurlNote(buildCurlFromFlow(f)))
 		}},
 	}
 	if m.eng != nil {
@@ -242,19 +239,25 @@ func (m *AppModel) handleSendToKey(v tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		menu.cursor = clampCursor(menu.cursor-1, len(menu.items))
 		return m, nil
 	case "enter":
-		m.sendTo = nil
-		return m, menu.items[menu.cursor].run(m, menu.flow)
+		return m, m.runSendTo(menu.items[menu.cursor], menu.flow)
 	}
 	for _, it := range menu.items {
 		if it.key == k {
-			m.sendTo = nil
-			return m, it.run(m, menu.flow)
+			return m, m.runSendTo(it, menu.flow)
 		}
 	}
 	return m, nil
 }
 
-func (m AppModel) renderSendTo() string {
+// runSendTo performs a menu action. The floating window closes first so the
+// destination is visible.
+func (m *AppModel) runSendTo(it sendItem, f *model.Flow) tea.Cmd {
+	m.sendTo = nil
+	m.closeFloating()
+	return it.run(m, f)
+}
+
+func (m *AppModel) renderSendTo() string {
 	var b strings.Builder
 	b.WriteString(stTitle.Render("Send to…") + "  " + stMuted.Render(sanitizeForTUI(truncate(m.sendTo.flow.Request.URL, 60))) + "\n\n")
 	for i, it := range m.sendTo.items {
@@ -273,9 +276,10 @@ func (m AppModel) renderSendTo() string {
 type editTarget int
 
 const (
-	editTargetNewTab     editTarget = iota // open edited request in a new Repeater tab
-	editTargetCurrentTab                   // replace the current Repeater tab's request
-	editTargetResponse                     // forward an intercepted response edited
+	editTargetNewTab        editTarget = iota // open edited request in a new Repeater tab
+	editTargetCurrentTab                      // replace the current Repeater tab's request
+	editTargetResponse                        // forward the paused response as edited
+	editTargetPausedRequest                   // forward the paused request as edited
 )
 
 // editorDoneMsg returns from $EDITOR.

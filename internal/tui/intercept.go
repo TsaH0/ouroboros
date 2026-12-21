@@ -2,14 +2,13 @@ package tui
 
 import (
 	"fmt"
-	"strings"
+	"slices"
 
 	"charm.land/bubbles/v2/table"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
 	"github.com/TsaH0/ouroboros/internal/model"
-	"github.com/TsaH0/ouroboros/internal/store"
 	"github.com/TsaH0/ouroboros/internal/workspace"
 )
 
@@ -21,14 +20,14 @@ type InterceptModel struct {
 	flows  []*model.Flow
 	width  int
 	height int
-	store  store.Store
 	// responses marks flows paused at the response (not the request).
 	responses map[string]bool
 }
 
 func interceptColumns(width int) []table.Column {
 	idW, methodW, hostW, pathW, timeW := 8, 7, 22, 0, 8
-	avail := width - 2 - (idW + methodW + hostW + timeW)
+	const columns = 5
+	avail := width - 2 - columns*cellPadding - (idW + methodW + hostW + timeW)
 	if avail > 12 {
 		pathW = avail
 	} else if avail > 0 {
@@ -48,7 +47,8 @@ func interceptColumns(width int) []table.Column {
 	return cols
 }
 
-func NewInterceptModel(st store.Store, width, height int) *InterceptModel {
+// NewInterceptModel creates an empty queue.
+func NewInterceptModel(width, height int) *InterceptModel {
 	cols := interceptColumns(max(40, width))
 	t := table.New(
 		table.WithColumns(cols),
@@ -61,7 +61,6 @@ func NewInterceptModel(st store.Store, width, height int) *InterceptModel {
 		table:  t,
 		width:  width,
 		height: height,
-		store:  st,
 	}
 }
 
@@ -127,15 +126,26 @@ func (m *InterceptModel) View() string {
 	return header + "\n" + m.table.View()
 }
 
+// Flows returns the paused flows, oldest first.
+func (m *InterceptModel) Flows() []*model.Flow { return slices.Clone(m.flows) }
+
+// Flow returns the paused flow with the given ID, or nil.
+func (m *InterceptModel) Flow(id string) *model.Flow {
+	for _, f := range m.flows {
+		if f.ID == id {
+			return f
+		}
+	}
+	return nil
+}
+
+// AddFlow queues a flow whose request is paused.
 func (m *InterceptModel) AddFlow(flow *model.Flow) {
 	if flow == nil {
 		return
 	}
-	// Deduplicate by ID
-	for _, f := range m.flows {
-		if f.ID == flow.ID {
-			return
-		}
+	if m.Flow(flow.ID) != nil {
+		return
 	}
 	m.flows = append(m.flows, flow)
 	m.rebuildRows()
@@ -146,11 +156,10 @@ func (m *InterceptModel) AddResponse(flow *model.Flow) {
 	if flow == nil {
 		return
 	}
+	m.RemoveFlow(flow.ID)
 	if m.responses == nil {
 		m.responses = map[string]bool{}
 	}
-	m.responses[flow.ID] = true
-	m.RemoveFlow(flow.ID)
 	m.responses[flow.ID] = true
 	m.flows = append(m.flows, flow)
 	m.rebuildRows()
@@ -159,16 +168,14 @@ func (m *InterceptModel) AddResponse(flow *model.Flow) {
 // IsResponse reports whether the queued flow is paused at the response.
 func (m *InterceptModel) IsResponse(id string) bool { return m.responses[id] }
 
+// RemoveFlow takes a flow off the queue. An unknown ID is a no-op.
 func (m *InterceptModel) RemoveFlow(id string) {
 	delete(m.responses, id)
-	filtered := m.flows[:0]
-	for _, f := range m.flows {
-		if f.ID != id {
-			filtered = append(filtered, f)
-		}
+	n := len(m.flows)
+	m.flows = slices.DeleteFunc(m.flows, func(f *model.Flow) bool { return f.ID == id })
+	if len(m.flows) != n {
+		m.rebuildRows()
 	}
-	m.flows = filtered
-	m.rebuildRows()
 }
 
 func (m *InterceptModel) ClearAll() {
@@ -193,18 +200,7 @@ func (m *InterceptModel) buildRow(flow *model.Flow) table.Row {
 	method, path := "", ""
 	if flow.Request != nil {
 		method = flow.Request.Method
-		path = flow.Request.URL
-		// Strip scheme+host for path column compactness
-		if strings.HasPrefix(path, "http://") || strings.HasPrefix(path, "https://") {
-			if idx := strings.Index(path[8:], "/"); idx != -1 {
-				path = path[8+idx:]
-			} else {
-				path = "/"
-			}
-		}
-		if len(path) > 60 {
-			path = path[:57] + "..."
-		}
+		path = compactPath(flow.Request.URL)
 	}
 	if m.responses[flow.ID] && flow.Response != nil {
 		method = fmt.Sprintf("◀%d", flow.Response.StatusCode)
@@ -216,11 +212,11 @@ func (m *InterceptModel) buildRow(flow *model.Flow) table.Row {
 		case "ID":
 			row = append(row, shortFlowID(flow.ID))
 		case "Method":
-			row = append(row, method)
+			row = append(row, truncate(sanitizeForTUI(method), c.Width))
 		case "Host":
-			row = append(row, truncate(flow.Host, c.Width))
+			row = append(row, truncate(sanitizeForTUI(flow.Host), c.Width))
 		case "Path":
-			row = append(row, truncate(path, c.Width))
+			row = append(row, truncate(sanitizeForTUI(path), c.Width))
 		case "Time":
 			row = append(row, fmt.Sprintf("%dms", flow.Duration.Milliseconds()))
 		}
@@ -228,26 +224,10 @@ func (m *InterceptModel) buildRow(flow *model.Flow) table.Row {
 	return row
 }
 
+// SelectedFlow returns the highlighted flow, or nil when the queue is empty.
 func (m *InterceptModel) SelectedFlow() *model.Flow {
-	if row := m.table.SelectedRow(); row != nil && len(row) > 0 {
-		sid := row[0]
-		for _, f := range m.flows {
-			if shortFlowID(f.ID) == sid {
-				return f
-			}
-		}
-	}
 	if len(m.flows) == 0 {
 		return nil
 	}
-	// Fallback to first row's flow
-	if len(m.table.SelectedRow()) == 0 && len(m.flows) > 0 {
-		return m.flows[0]
-	}
-	// Try to match by cursor index
-	idx := m.table.Cursor()
-	if idx >= 0 && idx < len(m.flows) {
-		return m.flows[idx]
-	}
-	return m.flows[0]
+	return m.flows[clampCursor(m.table.Cursor(), len(m.flows))]
 }

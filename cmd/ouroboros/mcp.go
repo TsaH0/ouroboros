@@ -30,7 +30,7 @@ func defaultDBPath() (string, error) {
 	return filepath.Join(home, ".config", "ouroboros", "ouroboros.db"), nil
 }
 
-const mcpUsage = `Usage: ouroboros mcp [--db PATH] [--verbose]
+const mcpUsage = `Usage: ouroboros mcp [--db PATH] [--allow-credentials] [--verbose]
 
 Serve the captured-traffic database to an LLM agent over the Model Context
 Protocol (stdio). Read-only: it never modifies the database or sends traffic.
@@ -52,6 +52,7 @@ func runMCP(args []string) int {
 	}
 	dbPath := fs.String("db", "", "SQLite database path (default: $OUROBOROS_DB or ~/.config/ouroboros/ouroboros.db)")
 	verbose := fs.Bool("verbose", false, "log MCP activity to stderr")
+	allowCreds := fs.Bool("allow-credentials", false, "let the agent request unredacted Authorization/Cookie/API-key headers")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -85,7 +86,7 @@ func runMCP(args []string) int {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	if err := mcpserver.New(db, logger).Run(ctx, &mcp.StdioTransport{}); err != nil && !errors.Is(err, context.Canceled) {
+	if err := mcpserver.New(db, logger, mcpserver.Options{AllowCredentials: *allowCreds}).Run(ctx, &mcp.StdioTransport{}); err != nil && !errors.Is(err, context.Canceled) {
 		fmt.Fprintf(os.Stderr, "ouroboros mcp: %v\n", err)
 		return 1
 	}

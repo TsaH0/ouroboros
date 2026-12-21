@@ -113,8 +113,13 @@ func newFixtureDB(t *testing.T) (*DB, string) {
 
 func connect(t *testing.T, db *DB) *mcp.ClientSession {
 	t.Helper()
+	return connectWith(t, db, Options{})
+}
+
+func connectWith(t *testing.T, db *DB, opts Options) *mcp.ClientSession {
+	t.Helper()
 	ctx := context.Background()
-	srv := New(db, nil)
+	srv := New(db, nil, opts)
 	st, ct := mcp.NewInMemoryTransports()
 	ss, err := srv.Connect(ctx, st, nil)
 	if err != nil {
@@ -516,9 +521,26 @@ func TestGetFlowRedactsCredentialsByDefault(t *testing.T) {
 	}
 
 	var plain FlowDetail
-	mustCall(t, cs, "get_flow", map[string]any{"id": idUserA, "include_credentials": true, "include_bodies": false}, &plain)
+	mustCall(t, connectWith(t, db, Options{AllowCredentials: true}), "get_flow", map[string]any{"id": idUserA, "include_credentials": true, "include_bodies": false}, &plain)
 	if plain.Request.Headers["Authorization"][0] != "Bearer "+secretA || plain.Redacted || plain.Request.Body != nil || plain.Response.Body != nil {
 		t.Errorf("opt-in credentials / body omission failed: %+v", plain)
+	}
+}
+
+// Redaction protects the user from the model, so the model alone must not be
+// able to switch it off.
+func TestCredentialsNeedOperatorConsent(t *testing.T) {
+	db, _ := newFixtureDB(t)
+	cs := connect(t, db)
+	for tool, args := range map[string]map[string]any{
+		"get_flow":      {"id": idUserA, "include_credentials": true},
+		"export_curl":   {"id": idUserA, "include_credentials": true},
+		"compare_flows": {"id_a": idUserA, "id_b": idUserB, "include_credentials": true},
+	} {
+		msg := call(t, cs, tool, args, nil)
+		if !strings.Contains(msg, "--allow-credentials") || strings.Contains(msg, secretA) {
+			t.Errorf("%s: got %q, want a refusal naming the operator flag", tool, msg)
+		}
 	}
 }
 
@@ -600,7 +622,7 @@ func TestExportCurl(t *testing.T) {
 		t.Errorf("body not shell-quoted:\n%s", c.Command)
 	}
 
-	mustCall(t, cs, "export_curl", map[string]any{"id": idUserA, "include_credentials": true}, &c)
+	mustCall(t, connectWith(t, db, Options{AllowCredentials: true}), "export_curl", map[string]any{"id": idUserA, "include_credentials": true}, &c)
 	if !strings.Contains(c.Command, "'Authorization: Bearer "+secretA+"'") || c.Redacted {
 		t.Errorf("opt-in credentials missing:\n%s", c.Command)
 	}

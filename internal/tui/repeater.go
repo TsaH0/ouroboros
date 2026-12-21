@@ -1,14 +1,10 @@
 package tui
 
 import (
-	"bytes"
 	"fmt"
-	"strings"
 	"time"
 
 	"charm.land/bubbles/v2/key"
-	"charm.land/bubbles/v2/textarea"
-	"charm.land/bubbles/v2/textinput"
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
@@ -20,14 +16,12 @@ import (
 // RepeaterModel shows a Burp/Caido-style side-by-side request editor and
 // response viewer (stacked vertically on narrow terminals).
 type RepeaterModel struct {
+	requestEditor
 	flow            *model.Flow
-	methodIn        textinput.Model
-	urlIn           textinput.Model
-	headersIn       textarea.Model
-	bodyIn          textarea.Model
 	respView        viewport.Model
 	keymap          repeaterKeyMap
 	resp            *model.Message
+	respTruncated   bool // the response was cut at the size limit
 	respErr         error
 	respDuration    time.Duration
 	timing          string // DNS/connect/TLS/TTFB breakdown when available
@@ -38,10 +32,12 @@ type RepeaterModel struct {
 	statusNote      string
 	width           int
 	height          int
-	focusIdx        int  // 0=method, 1=url, 2=headers, 3=body, 4=response
 	editing         bool // vim-style insert mode for the selected request field
 	scopeBlocked    bool // true when out-of-scope and awaiting confirmation
 }
+
+// focusResponse is the focusIdx of the response, after the editor's fields.
+const focusResponse = fieldCount
 
 type repeaterKeyMap struct {
 	send      key.Binding
@@ -59,31 +55,20 @@ type repeaterKeyMap struct {
 }
 
 func NewRepeaterModel(flow *model.Flow, width, height int) RepeaterModel {
-	methodIn := textinput.New()
-	methodIn.Placeholder = "GET"
-
-	urlIn := textinput.New()
-	urlIn.Placeholder = "https://example.com/api"
-
-	headersIn := textarea.New()
-	headersIn.Placeholder = "Content-Type: application/json"
-
-	bodyIn := textarea.New()
-	bodyIn.Placeholder = `{"key": "value"}`
-
+	var req *model.Message
+	if flow != nil {
+		req = flow.Request
+	}
 	respView := viewport.New(viewport.WithWidth(max(20, width/2-4)), viewport.WithHeight(max(5, height-6)))
 	respView.SoftWrap = true
 
 	m := RepeaterModel{
-		flow:       flow,
-		methodIn:   methodIn,
-		urlIn:      urlIn,
-		headersIn:  headersIn,
-		bodyIn:     bodyIn,
-		respView:   respView,
-		prettyJSON: true,
-		width:      width,
-		height:     height,
+		requestEditor: newRequestEditor(req, flow.HasTag(model.TagRequestTruncated)),
+		flow:          flow,
+		respView:      respView,
+		prettyJSON:    true,
+		width:         width,
+		height:        height,
 		keymap: repeaterKeyMap{
 			send:      key.NewBinding(key.WithKeys("enter", "s", "f5", "ctrl+j"), key.WithHelp("enter/s/f5", "send")),
 			sendEdit:  key.NewBinding(key.WithKeys("f5", "ctrl+j"), key.WithHelp("f5/ctrl+j", "send")),
@@ -99,15 +84,6 @@ func NewRepeaterModel(flow *model.Flow, width, height int) RepeaterModel {
 			copyCurl:  key.NewBinding(key.WithKeys("y"), key.WithHelp("y", "copy cURL")),
 		},
 	}
-
-	if flow != nil && flow.Request != nil {
-		m.methodIn.SetValue(flow.Request.Method)
-		m.urlIn.SetValue(flow.Request.URL)
-		m.headersIn.SetValue(renderHeaders(flow.Request.Headers))
-		m.bodyIn.SetValue(string(flow.Request.Body))
-	}
-	m.updateFocus()
-
 	return m
 }
 
@@ -121,7 +97,7 @@ func (m RepeaterModel) Update(mgs tea.Msg) (RepeaterModel, tea.Cmd) {
 		m.sending = false
 		m.respDuration = v.duration
 		m.timing = v.timing
-		setRepeaterResponse(&m, v.resp, v.err)
+		m.setResponse(v.resp, v.err, v.flow.HasTag(model.TagResponseTruncated))
 		return m, nil
 	case repeaterScopeBlockMsg:
 		m.sending = false
@@ -129,7 +105,7 @@ func (m RepeaterModel) Update(mgs tea.Msg) (RepeaterModel, tea.Cmd) {
 		return m, nil
 	case tea.PasteMsg:
 		if m.editing {
-			return m.updateFocusedInput(mgs)
+			return m, m.updateField(mgs)
 		}
 		return m, nil
 	case tea.WindowSizeMsg:
@@ -153,18 +129,18 @@ func (m RepeaterModel) Update(mgs tea.Msg) (RepeaterModel, tea.Cmd) {
 			switch {
 			case key.Matches(v, m.keymap.done):
 				m.editing = false
-				m.updateFocus()
+				m.blur()
 				return m, nil
 			case key.Matches(v, m.keymap.sendEdit):
 				m.sending = true
 				return m, m.sendCmd()
 			case key.Matches(v, m.keymap.fieldNext):
-				m.focusIdx = (m.focusIdx + 1) % 4
-				m.updateFocus()
+				m.focusIdx = (m.focusIdx + 1) % fieldCount
+				m.focusField()
 				return m, nil
 			case key.Matches(v, m.keymap.fieldPrev):
-				m.focusIdx = (m.focusIdx + 3) % 4
-				m.updateFocus()
+				m.focusIdx = (m.focusIdx + fieldCount - 1) % fieldCount
+				m.focusField()
 				return m, nil
 			}
 		} else {
@@ -172,23 +148,21 @@ func (m RepeaterModel) Update(mgs tea.Msg) (RepeaterModel, tea.Cmd) {
 			case key.Matches(v, m.keymap.back):
 				return m, func() tea.Msg { return backToListMsg{} }
 			case key.Matches(v, m.keymap.next):
-				m.focusIdx = (m.focusIdx + 1) % 5
-				m.updateFocus()
+				m.focusIdx = (m.focusIdx + 1) % (focusResponse + 1)
 				return m, nil
 			case key.Matches(v, m.keymap.prev):
-				m.focusIdx = (m.focusIdx + 4) % 5
-				m.updateFocus()
+				m.focusIdx = (m.focusIdx + focusResponse) % (focusResponse + 1)
 				return m, nil
 			case key.Matches(v, m.keymap.edit):
-				if m.focusIdx < 4 {
+				if m.focusIdx < focusResponse {
 					m.editing = true
-					m.updateFocus()
+					m.focusField()
 				}
 				return m, nil
 			case key.Matches(v, m.keymap.pretty):
 				m.prettyJSON = !m.prettyJSON
 				if m.resp != nil {
-					setRepeaterResponse(&m, m.resp, m.respErr)
+					m.setResponse(m.resp, m.respErr, m.respTruncated)
 				}
 				return m, nil
 			case key.Matches(v, m.keymap.redirect):
@@ -204,18 +178,8 @@ func (m RepeaterModel) Update(mgs tea.Msg) (RepeaterModel, tea.Cmd) {
 				if m.flow != nil {
 					scheme, host = m.flow.Scheme, m.flow.Host
 				}
-				curl := buildCurlFromParts(
-					strings.TrimSpace(m.methodIn.Value()),
-					strings.TrimSpace(m.urlIn.Value()),
-					scheme, host,
-					parseHeaders(m.headersIn.Value()),
-					[]byte(m.bodyIn.Value()),
-				)
-				if err := copyToClipboard(curl); err != nil {
-					m.statusNote = "Clipboard unavailable"
-				} else {
-					m.statusNote = "✓ Copied edited request as cURL"
-				}
+				e := m.edits()
+				m.statusNote = copyCurlNote(buildCurlFromParts(e.Method, e.URL, scheme, host, e.Headers, e.Body))
 				return m, nil
 			case key.Matches(v, m.keymap.send):
 				m.sending = true
@@ -225,9 +189,9 @@ func (m RepeaterModel) Update(mgs tea.Msg) (RepeaterModel, tea.Cmd) {
 	}
 
 	if m.editing {
-		return m.updateFocusedInput(mgs)
+		return m, m.updateField(mgs)
 	}
-	if m.focusIdx == 4 {
+	if m.focusIdx == focusResponse {
 		var cmd tea.Cmd
 		m.respView, cmd = m.respView.Update(mgs)
 		return m, cmd
@@ -241,63 +205,16 @@ func (m RepeaterModel) sendCmd() tea.Cmd {
 
 // sendCmdWith builds the send command; override skips the scope check.
 func (m RepeaterModel) sendCmdWith(override bool) tea.Cmd {
-	return func() tea.Msg {
-		return repeaterSendMsg{
-			override: override,
-			http2:    m.http2,
-			flow:     m.flow,
-			edits: repeater.Edits{
-				Method:          strings.TrimSpace(m.methodIn.Value()),
-				URL:             strings.TrimSpace(m.urlIn.Value()),
-				Headers:         parseHeaders(m.headersIn.Value()),
-				Body:            []byte(m.bodyIn.Value()),
-				FollowRedirects: m.followRedirects,
-			},
-		}
-	}
-}
-
-func (m RepeaterModel) updateFocusedInput(mgs tea.Msg) (RepeaterModel, tea.Cmd) {
-	var cmd tea.Cmd
-	switch m.focusIdx {
-	case 0:
-		m.methodIn, cmd = m.methodIn.Update(mgs)
-	case 1:
-		m.urlIn, cmd = m.urlIn.Update(mgs)
-	case 2:
-		m.headersIn, cmd = m.headersIn.Update(mgs)
-	case 3:
-		m.bodyIn, cmd = m.bodyIn.Update(mgs)
-	}
-	return m, cmd
-}
-
-func (m *RepeaterModel) updateFocus() {
-	m.methodIn.Blur()
-	m.urlIn.Blur()
-	m.headersIn.Blur()
-	m.bodyIn.Blur()
-	if !m.editing {
-		return
-	}
-	switch m.focusIdx {
-	case 0:
-		m.methodIn.Focus()
-	case 1:
-		m.urlIn.Focus()
-	case 2:
-		m.headersIn.Focus()
-	case 3:
-		m.bodyIn.Focus()
-	}
+	send := repeaterSendMsg{override: override, http2: m.http2, flow: m.flow, edits: m.currentEdits()}
+	return func() tea.Msg { return send }
 }
 
 func (m RepeaterModel) renderResponseHeader(activeStyle lipgloss.Style) string {
 	var label string
-	if m.focusIdx == 4 {
+	if m.focusIdx == focusResponse {
 		label = activeStyle.Render("▶ Response")
 	} else {
-		label = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(colAccent)).Render("Response")
+		label = stTitle.Render("Response")
 	}
 	if m.sending {
 		return label + "  " + lipgloss.NewStyle().Foreground(lipgloss.Color(colYellow)).Bold(true).Render("● Sending...")
@@ -305,11 +222,14 @@ func (m RepeaterModel) renderResponseHeader(activeStyle lipgloss.Style) string {
 	if m.resp != nil {
 		meta := fmt.Sprintf("  %s  %s",
 			renderStatusBadge(m.resp.StatusCode),
-			lipgloss.NewStyle().Foreground(lipgloss.Color(colMuted)).Render(
+			stMuted.Render(
 				fmt.Sprintf("%dms · %s", m.respDuration.Milliseconds(), formatByteSize(len(m.resp.Body)))),
 		)
+		if m.respTruncated {
+			meta += stWarn.Render("  truncated")
+		}
 		if m.timing != "" {
-			meta += "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color(colMuted)).Render(m.timing)
+			meta += "\n" + stMuted.Render(m.timing)
 		}
 		return label + meta
 	}
@@ -320,22 +240,21 @@ func (m RepeaterModel) View() tea.View {
 	width := max(40, m.width)
 	height := max(16, m.height)
 
-	activeStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("205"))
-	labelStyle := lipgloss.NewStyle().Width(10)
+	activeStyle := stInsert
 
-	modeBadge := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(colAccent)).Render("[NORMAL]")
+	modeBadge := stTitle.Render("[NORMAL]")
 	if m.editing {
-		modeBadge = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("205")).Render("[INSERT]")
+		modeBadge = stInsert.Render("[INSERT]")
 	}
-	redirBadge := lipgloss.NewStyle().Foreground(lipgloss.Color(colMuted)).Render("redirects:off")
+	redirBadge := stMuted.Render("redirects:off")
 	if m.followRedirects {
 		redirBadge = lipgloss.NewStyle().Foreground(lipgloss.Color(colYellow)).Render("redirects:ON")
 	}
-	prettyBadge := lipgloss.NewStyle().Foreground(lipgloss.Color(colMuted)).Render("json:raw")
+	prettyBadge := stMuted.Render("json:raw")
 	if m.prettyJSON {
 		prettyBadge = lipgloss.NewStyle().Foreground(lipgloss.Color(colGreen)).Render("json:pretty")
 	}
-	header := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(colAccent)).Render(" ◉ Repeater ") +
+	header := stTitle.Render(" ◉ Repeater ") +
 		modeBadge + "  " + redirBadge + "  " + prettyBadge
 	if m.statusNote != "" {
 		header += "  " + lipgloss.NewStyle().Foreground(lipgloss.Color(colGreen)).Render(m.statusNote)
@@ -364,18 +283,18 @@ func (m RepeaterModel) View() tea.View {
 		m.respView.SetHeight(max(6, innerH-2))
 
 		leftPane := lipgloss.NewStyle().Width(leftW).Render(lipgloss.JoinVertical(lipgloss.Left,
-			lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(colAccent)).Render("Request"),
-			m.renderFieldLabel(0, labelStyle, activeStyle, "Method:")+m.methodIn.View(),
-			m.renderFieldLabel(1, labelStyle, activeStyle, "URL:")+m.urlIn.View(),
-			m.renderFieldLabel(2, labelStyle, activeStyle, "Headers:")+"\n"+m.headersIn.View(),
-			m.renderFieldLabel(3, labelStyle, activeStyle, "Body:")+"\n"+m.bodyIn.View(),
+			stTitle.Render("Request"),
+			m.fieldLabel(fieldMethod)+m.methodIn.View(),
+			m.fieldLabel(fieldURL)+m.urlIn.View(),
+			m.fieldLabel(fieldHeaders)+"\n"+m.headersIn.View(),
+			m.fieldLabel(fieldBody)+"\n"+m.bodyIn.View(),
 		))
 
 		respContent := m.respView.View()
 		if m.scopeBlocked {
 			respContent = lipgloss.NewStyle().Foreground(lipgloss.Color(colRed)).Bold(true).Render("OUT OF SCOPE — press Y to send anyway, N to cancel")
 		} else if m.resp == nil && m.respErr == nil && !m.sending {
-			respContent = lipgloss.NewStyle().Foreground(lipgloss.Color(colMuted)).Render("(no response yet — press enter, s, F5, or ctrl+j to send)")
+			respContent = stMuted.Render("(no response yet — press enter, s, F5, or ctrl+j to send)")
 		}
 		rightPane := lipgloss.NewStyle().Width(rightW).
 			BorderLeft(true).BorderStyle(lipgloss.NormalBorder()).BorderForeground(lipgloss.Color(colMuted)).
@@ -412,22 +331,15 @@ func (m RepeaterModel) View() tea.View {
 
 	s := lipgloss.JoinVertical(lipgloss.Left,
 		header,
-		m.renderFieldLabel(0, labelStyle, activeStyle, "Method:")+m.methodIn.View(),
-		m.renderFieldLabel(1, labelStyle, activeStyle, "URL:")+m.urlIn.View(),
-		m.renderFieldLabel(2, labelStyle, activeStyle, "Headers:")+"\n"+m.headersIn.View(),
-		m.renderFieldLabel(3, labelStyle, activeStyle, "Body:")+"\n"+m.bodyIn.View(),
+		m.fieldLabel(fieldMethod)+m.methodIn.View(),
+		m.fieldLabel(fieldURL)+m.urlIn.View(),
+		m.fieldLabel(fieldHeaders)+"\n"+m.headersIn.View(),
+		m.fieldLabel(fieldBody)+"\n"+m.bodyIn.View(),
 		respLabel,
 		respContent,
 		footer,
 	)
 	return tea.View{Content: s, AltScreen: true}
-}
-
-func (m RepeaterModel) renderFieldLabel(idx int, base, active lipgloss.Style, label string) string {
-	if m.focusIdx == idx {
-		return active.Render("▶ " + strings.TrimSuffix(label, ":") + ":")
-	}
-	return base.Render(label)
 }
 
 // repeaterSendMsg signals the AppModel to send the replay request.
@@ -455,78 +367,21 @@ type repeaterResultMsg struct {
 }
 
 // currentEdits returns the request as currently edited.
-func (m RepeaterModel) currentEdits() repeater.Edits {
-	return repeater.Edits{
-		Method:          strings.TrimSpace(m.methodIn.Value()),
-		URL:             strings.TrimSpace(m.urlIn.Value()),
-		Headers:         parseHeaders(m.headersIn.Value()),
-		Body:            []byte(m.bodyIn.Value()),
-		FollowRedirects: m.followRedirects,
-	}
+func (m *RepeaterModel) currentEdits() repeater.Edits {
+	e := m.edits()
+	e.FollowRedirects = m.followRedirects
+	return e
 }
 
-// loadRequest fills the editor from a request message.
-func (m *RepeaterModel) loadRequest(r *model.Message) {
-	if r == nil {
-		return
-	}
-	m.methodIn.SetValue(r.Method)
-	m.urlIn.SetValue(r.URL)
-	m.headersIn.SetValue(renderHeaders(r.Headers))
-	m.bodyIn.SetValue(string(r.Body))
-}
-
-func renderHeaders(h map[string][]string) string {
-	return renderHeadersForEdit(h)
-}
-
-func parseHeaders(s string) map[string][]string {
-	h := make(map[string][]string)
-	for _, line := range strings.Split(s, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		parts := strings.SplitN(line, ":", 2)
-		if len(parts) != 2 {
-			continue
-		}
-		k := strings.TrimSpace(parts[0])
-		v := strings.TrimSpace(parts[1])
-		h[k] = append(h[k], v)
-	}
-	return h
-}
-
-func setRepeaterResponse(m *RepeaterModel, resp *model.Message, err error) {
-	m.resp = resp
-	m.respErr = err
-	var b bytes.Buffer
-	if err != nil {
-		fmt.Fprintf(&b, "Replay error: %s\n", sanitizeForTUI(err.Error()))
-		m.respView.SetContent(b.String())
-		return
-	}
-	if resp == nil {
+// setResponse shows the outcome of a send.
+func (m *RepeaterModel) setResponse(resp *model.Message, err error, truncated bool) {
+	m.resp, m.respErr, m.respTruncated = resp, err, truncated
+	switch {
+	case err != nil:
+		m.respView.SetContent("Replay error: " + sanitizeForTUI(err.Error()))
+	case resp == nil:
 		m.respView.SetContent("Replay returned no response.")
-		return
+	default:
+		m.respView.SetContent(renderResponseBlock(resp, bodyOptions{pretty: m.prettyJSON, limit: viewerBodyLimit}))
 	}
-	m.respView.SetContent(renderResponseBlock(resp, m.prettyJSON))
-}
-
-func max(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
-}
-
-func clamp(v, lo, hi int) int {
-	if v < lo {
-		return lo
-	}
-	if v > hi {
-		return hi
-	}
-	return v
 }

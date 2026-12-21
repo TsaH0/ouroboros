@@ -286,7 +286,7 @@ func TestDetailSanitizesEveryNetworkField(t *testing.T) {
 			Headers: map[string][]string{"Server": {"nginx\u009b2J"}}},
 		Error: "boom \x1b[31m",
 	}
-	out := renderFlowDetail(f)
+	out := renderFlow(f, partBoth, viewPretty)
 	for _, bad := range []string{"\x1b[2J", "\x1b]0;", "\x1b]52;", "\x1b[1A", "\x1b[2K", "\u009b", "\r", "\x07"} {
 		if strings.Contains(out, bad) {
 			t.Errorf("detail output contains raw %q", bad)
@@ -327,7 +327,7 @@ func TestGzipPreviewIsBounded(t *testing.T) {
 	if len(dec) > 1<<20 {
 		t.Fatalf("decompressed %d bytes to render a preview; must stop early", len(dec))
 	}
-	out := renderBody(buf.Bytes(), map[string][]string{"Content-Encoding": {"gzip"}}, "Response Body")
+	out := renderBody(buf.Bytes(), map[string][]string{"Content-Encoding": {"gzip"}}, "Response Body", previewBody)
 	if !strings.Contains(out, "truncated") {
 		t.Fatalf("a capped decompression should say it was truncated:\n%.300s", out)
 	}
@@ -343,20 +343,15 @@ func TestHeadersRenderInSortedOrder(t *testing.T) {
 		h[k] = []string{"v"}
 	}
 	want := []string{"Accept", "Content-Type", "Cookie", "Host", "Origin", "Referer", "User-Agent", "X-A", "X-B", "Zeta"}
-	for name, render := range map[string]func(map[string][]string) string{
-		"detail editor":   renderHeadersForEdit,
-		"repeater editor": renderHeaders,
-	} {
-		var got []string
-		for _, line := range strings.Split(strings.TrimSpace(render(h)), "\n") {
-			got = append(got, strings.SplitN(line, ":", 2)[0])
-		}
-		if strings.Join(got, ",") != strings.Join(want, ",") {
-			t.Errorf("%s order = %v, want %v", name, got, want)
-		}
+	var got []string
+	for _, line := range strings.Split(strings.TrimSpace(renderHeadersForEdit(h)), "\n") {
+		got = append(got, strings.SplitN(line, ":", 2)[0])
+	}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("editor order = %v, want %v", got, want)
 	}
 	f := &model.Flow{ID: "f", Request: &model.Message{Method: "GET", URL: "/", Headers: h}}
-	out := renderFlowDetail(f)
+	out := renderFlow(f, partBoth, viewPretty)
 	last := -1
 	for _, k := range want {
 		i := strings.Index(out, k+":")

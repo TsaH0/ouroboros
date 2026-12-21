@@ -46,6 +46,7 @@ type reconRunMsg struct {
 type reconResultMsg struct {
 	summary *recon.ReconSummary
 	err     error
+	saveErr error // the run finished but could not be stored
 }
 
 // ReconModel is the TUI model for the Recon Intelligence Workspace.

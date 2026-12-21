@@ -15,6 +15,7 @@ package query
 import (
 	"fmt"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -53,6 +54,12 @@ type Query struct {
 // Empty reports whether q has no terms.
 func (q *Query) Empty() bool { return q == nil || len(q.Terms) == 0 }
 
+// HasText reports whether q searches headers or bodies (~ terms and bare
+// words), which needs the store or a fully loaded flow.
+func (q *Query) HasText() bool {
+	return q != nil && slices.ContainsFunc(q.Terms, func(t Term) bool { return t.Op == '~' || t.Field == "" })
+}
+
 // Parse parses a filter string. An unknown field or malformed value is an
 // error so typos are reported instead of silently matching nothing.
 func Parse(s string) (*Query, error) {
@@ -81,7 +88,6 @@ func MustParse(s string) *Query {
 }
 
 type token struct {
-	text   string // field+op+value as written, unquoted value
 	field  string
 	op     byte
 	value  string

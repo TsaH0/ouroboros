@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -115,6 +116,26 @@ func (f *Flow) EffectiveSource() Source {
 	return f.Source
 }
 
+// Tags the engine sets on flows. They are stored and searchable (tag:edited).
+const (
+	TagEdited            = "edited"         // changed by hand while intercepted
+	TagModified          = "modified"       // rewritten by a hook
+	TagHookError         = "hook-error"     // a hook failed; see Notes
+	TagPassThrough       = "pass-through"   // tunnelled without TLS interception
+	TagRequestTruncated  = "req-truncated"  // request body longer than the capture limit
+	TagResponseTruncated = "resp-truncated" // response body longer than the capture limit
+)
+
+// HasTag reports whether the flow carries tag.
+func (f *Flow) HasTag(tag string) bool { return f != nil && slices.Contains(f.Tags, tag) }
+
+// AddTag adds tag unless the flow already has it.
+func (f *Flow) AddTag(tag string) {
+	if !f.HasTag(tag) {
+		f.Tags = append(f.Tags, tag)
+	}
+}
+
 // FlowSummary is the lean metadata row used by tables and paginated listings.
 // It never carries bodies.
 type FlowSummary struct {
@@ -160,6 +181,24 @@ func Summarize(f *Flow) FlowSummary {
 		s.MIME = MIMEOf(f.Response.Headers)
 	}
 	return s
+}
+
+// PartialFlow turns a summary back into a metadata-only flow, for list views
+// that do not need headers or bodies.
+func (s FlowSummary) PartialFlow() *Flow {
+	f := &Flow{
+		ID: s.ID, StartTime: s.StartTime, Duration: s.Duration, Scheme: s.Scheme,
+		Host: s.Host, Error: s.Error, ScopeStatus: s.ScopeStatus, State: s.State,
+		Tags: s.Tags, Notes: s.Notes, Source: s.Source, Protocol: s.Protocol,
+		ParentFlowID: s.ParentID, Partial: true, Summary: &s,
+	}
+	if s.Method != "" || s.URL != "" {
+		f.Request = &Message{Method: s.Method, URL: s.URL}
+	}
+	if s.Status != 0 {
+		f.Response = &Message{StatusCode: s.Status}
+	}
+	return f
 }
 
 // PathOf returns the path and query of a URL, or the input when unparsable.

@@ -26,7 +26,7 @@ Ouroboros brings the core workflow of **Burp Suite** and **Caido** into a fast, 
 
 ### Highlights
 
-- **HTTP/HTTPS MITM Proxy** (`:8080` by default; pass `--proxy-addr 127.0.0.1:8080` to keep it off your LAN) with dynamic ECDSA leaf certificates, a bounded CA-scoped LRU cert cache, a 10 MiB per-body capture cap (larger bodies are still forwarded in full; History keeps the first 10 MiB), and clean graceful shutdown
+- **HTTP/HTTPS MITM Proxy** (`127.0.0.1:8080` by default, so only this machine can use it) with dynamic ECDSA leaf certificates, a bounded CA-scoped LRU cert cache, a 10 MiB per-body capture cap (larger bodies are still forwarded in full; History keeps the first 10 MiB), and clean graceful shutdown
 - **Proxy pipeline**: request and response interception, Match & Replace rules, session-handling macros, Starlark extension hooks, HTTP/2 (ALPN `h2`) to clients, WebSocket capture, TLS pass-through for pinned hosts, upstream HTTP/SOCKS5 chaining, and invisible (non-proxy-aware) mode. Raw wire bytes are kept exactly as sent.
 - **Burp/Caido-Style TUI Workbench** built on Bubble Tea v2 & Lip Gloss v2, with nine fixed workspaces:
   `1` Target (site map) · `2` Proxy history · `3` Repeater · `4` Intercept · `5` Issues · `6` Decoder · `7` Comparer · `8` Logger · `9` Scope
@@ -103,7 +103,7 @@ make build
 
 | Flag | Default | Description |
 |---|---|---|
-| `--proxy-addr` | `:8080` | Proxy listen address |
+| `--proxy-addr` | `127.0.0.1:8080` | Proxy listen address. `:8080` accepts other devices on your network (a phone, a VM) and prints a warning |
 | `--db` | `~/.config/ouroboros/ouroboros.db` | SQLite database path (also `$OUROBOROS_DB`) |
 | `--memory` | `false` | Use bounded in-memory store instead of SQLite |
 | `--install-ca` | `false` | Print the local CA certificate PEM to stdout |
@@ -180,7 +180,8 @@ Press `?` at any time inside Ouroboros to open the interactive cheat sheet.
 | `j` / `k` | Navigate flows (updates live Request/Response split preview) |
 | `/` | Filter: a plain word searches host, path, method and status; the query language supports `host:` `method:` `status:` (`404`, `4xx`, `>=400`, `400-599`) `path:` `ext:` `mime:` `source:` `in:scope` `tag:` and full-text `body~` `req~` `resp~` `header~`, with `-` to negate |
 | `v` / `Tab` | Toggle live split preview / Switch Request & Response preview tab |
-| `Enter` | Open full-screen Flow Detail (`Tab` cycles All/Req/Resp, `p` toggles JSON pretty-print) |
+| `w` | Open the WebSocket viewer for the selected connection |
+| `Enter` | Open full-screen Flow Detail (`Tab` cycles All/Req/Resp, `m` cycles Pretty/Raw/Headers/Params/Hex, `p` toggles Pretty/Raw) |
 | `r` | Send selected flow to side-by-side Repeater |
 | `y` | Copy selected flow as a shell-safe `curl` command |
 | `s` / `f` / `p` | Toggle host scope (session) / Filter in-scope only / Switch scope preset |
@@ -206,6 +207,7 @@ Press `?` at any time inside Ouroboros to open the interactive cheat sheet.
 | `6` Decoder | `i` edit input, `a` add a transform, `x` remove last, `c` clear chain, `y` copy output |
 | `7` Comparer | `m` lines / words / bytes, `w` swap, `j`/`k` scroll |
 | `8` Logger | `/` query (same language as History, e.g. `source:repeater`) |
+| WebSockets | `G` follow live frames, `x` text / hex, `a` this connection / all, `/` filter |
 | `:options` | HTTP/2, response interception, passive scanner on/off and scope, TLS pass-through list, upstream proxy |
 | `:match-replace` | `a` add `part \| match \| replace \| regex(y/n) \| comment`, `space` toggle, `d` delete |
 
@@ -259,7 +261,7 @@ Generic MCP client config:
 | Layer | Tools | Purpose |
 |---|---|---|
 | **1 Survey** | `overview`, `list_hosts`, `list_scope` | Project snapshot, host volume/errors, and active scope rules |
-| **2 Map** | `search_flows`, `list_endpoints`, `list_parameters`, `list_recon` | Attack-surface mapping, nested JSON/query/form parameter risk tagging, and stored recon runs (`list_recon` is empty until recon runs are persisted; the TUI keeps them in memory today) |
+| **2 Map** | `search_flows`, `list_endpoints`, `list_parameters`, `list_recon` | Attack-surface mapping, nested JSON/query/form parameter risk tagging, and stored recon runs |
 | **3 Triage** | `triage_summary`, `triage`, `list_findings` | Single-pass classification across `injection`, `risky_params`, `server_errors`, `auth`, `sensitive_paths`, and `security_headers` (CORS/cookies/banners); passive-scanner findings with evidence and flow IDs (false positives hidden) |
 | **4 Inspect** | `get_flow`, `get_flow_body`, `export_curl`, `compare_flows` | Paged body inspection, redacted `$OUROBOROS_*` cURL export, and structured header/body/timing diffs for IDOR & blind timing checks |
 | **5 Review** | `list_analyses` | Stored AI analyses with high-impact class filtering |
@@ -271,7 +273,7 @@ Generic MCP client config:
 - **Strict read-only SQLite** (`query_only(1)`) — cannot modify the database
 - **Zero network I/O** — never replays or sends requests to targets
 - **Parameterized SQL** — every filter argument is bound
-- **Credential redaction by default** — `Authorization`, `Cookie`, and API key headers are redacted (`export_curl` emits `$OUROBOROS_*` env vars unless `include_credentials: true`)
+- **Credential redaction by default** — `Authorization`, `Cookie`, and API key headers are redacted (`export_curl` emits `$OUROBOROS_*` env vars). A client can ask for the real values with `include_credentials: true` only if you started the server with `ouroboros mcp --allow-credentials`
 - **Bounded output** — paged results and capped body views prevent context flooding
 
 ---
@@ -290,6 +292,7 @@ ouroboros --install-skill --skill-dir ~/.gemini/antigravity-cli/skills/ouroboros
 
 ## Scope Safety & Privacy
 
+- Scope rules that cannot be compiled are rejected; if a stored rule is broken, nothing is in scope until it is fixed. An intercepted request cannot be edited to point outside the scope.
 - Only test systems you own or have explicit authorization to test (e.g., PortSwigger Web Security Academy labs or authorized bug bounty programs).
 - All data stays local (`~/.config/ouroboros/ouroboros.db`, `~/.config/ouroboros/ca.pem`).
 - Captured traffic may contain session tokens and credentials; protect your SQLite database accordingly.
@@ -297,11 +300,12 @@ ouroboros --install-skill --skill-dir ~/.gemini/antigravity-cli/skills/ouroboros
 ## Development
 
 ```sh
-make fmt
-go vet ./...
-make test-race
-make build
+make help       # list all targets
+make check      # what CI runs: formatting, vet, staticcheck, race tests, build
+make cover      # test coverage
 ```
+
+CI (`.github/workflows/ci.yml`) runs the same checks on pull requests and on pushes to `main`.
 
 ## License
 

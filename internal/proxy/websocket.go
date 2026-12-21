@@ -47,7 +47,7 @@ func (p *Proxy) relayWebSocket(in *inbound, client net.Conn, clientR *bufio.Read
 		reqMsg.Raw = nil
 	}
 	flow := &model.Flow{
-		ID: newULID(), StartTime: start, ClientAddr: in.clientAddr, Scheme: in.scheme, Host: in.host,
+		ID: NewID(), StartTime: start, ClientAddr: in.clientAddr, Scheme: in.scheme, Host: in.host,
 		Request: reqMsg, State: model.FlowPending, Source: model.SourceProxy, Protocol: model.ProtoWebSocket, TLS: in.tls,
 	}
 	if p.scope != nil {
@@ -82,7 +82,7 @@ func (p *Proxy) relayWebSocket(in *inbound, client net.Conn, clientR *bufio.Read
 		resp.Body.Close()
 		flow.Response.Body = body
 		flow.State = model.FlowCompleted
-		p.finalizeFlow(flow, nil)
+		p.finalizeFlow(flow)
 		bw := bufio.NewWriter(client)
 		_ = (&h1Sink{bw: bw, method: r.Method}).writeResponse(resp.StatusCode, resp.Header, strings.NewReader(string(body)), int64(len(body)))
 		return
@@ -99,7 +99,7 @@ func (p *Proxy) relayWebSocket(in *inbound, client net.Conn, clientR *bufio.Read
 	}
 	flow.State = model.FlowCompleted
 	flow.Duration = time.Since(start)
-	p.finalizeFlow(flow, nil)
+	p.finalizeFlow(flow)
 
 	var once sync.Once
 	closeBoth := func() {
@@ -137,15 +137,14 @@ func (p *Proxy) pumpFrames(src io.Reader, dst io.Writer, flow *model.Flow, dir m
 			return
 		}
 		m := &model.WSMessage{
-			ID: newULID(), ConnID: flow.ID, Host: flow.Host, Direction: dir,
+			ID: NewID(), ConnID: flow.ID, Host: flow.Host, Direction: dir,
 			Opcode: frame.opcode, Payload: frame.payload, Truncated: frame.truncated, Time: time.Now(),
 		}
-		_ = p.store.SaveWSMessage(context.Background(), m)
-		p.publish(msg.WSFrame{Msg: m})
-		if frame.opcode == 8 { // close
-			// Keep relaying: the peer answers with its own close frame.
-			continue
+		if err := p.store.SaveWSMessage(context.Background(), m); err != nil {
+			p.logf("proxy: websocket frame on %s was not saved: %v", flow.ID, err)
 		}
+		// Relaying continues after a close frame: the peer answers with its own.
+		p.publish(msg.WSFrame{Msg: m})
 	}
 }
 

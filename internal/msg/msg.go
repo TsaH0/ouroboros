@@ -40,7 +40,8 @@ type ForwardInterceptedFlow struct {
 	Edited *EditedRequest
 }
 
-// EditedRequest carries an edited request for intercept forward.
+// EditedRequest carries an edited request for intercept forward. Empty or nil
+// fields are forwarded as captured; a non-nil empty Body removes the body.
 type EditedRequest struct {
 	Method  string
 	URL     string

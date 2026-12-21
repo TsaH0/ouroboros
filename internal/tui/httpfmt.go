@@ -2,12 +2,15 @@ package tui
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"sort"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"charm.land/lipgloss/v2"
@@ -54,7 +57,7 @@ func renderMethodBadge(method string) string {
 
 func renderStatusBadge(code int) string {
 	if code <= 0 {
-		return lipgloss.NewStyle().Foreground(lipgloss.Color(colMuted)).Render("—")
+		return stMuted.Render("—")
 	}
 	text := http.StatusText(code)
 	label := fmt.Sprintf("%d", code)
@@ -77,18 +80,32 @@ func writeStyledHeaders(b *strings.Builder, h map[string][]string) {
 	}
 }
 
+// Display limits. The preview is redrawn often, so it is much smaller than the
+// viewer. Larger bodies can be opened in $EDITOR.
+const (
+	previewBodyLimit = 8 << 10
+	viewerBodyLimit  = 256 << 10
+	viewerHexLimit   = 64 << 10
+	// prettyJSONLimit skips re-indenting bodies that would stall the UI.
+	prettyJSONLimit = 1 << 20
+)
+
+// bodyOptions controls how a body is displayed.
+type bodyOptions struct {
+	pretty bool // indent JSON
+	limit  int  // bytes shown
+}
+
+var previewBody = bodyOptions{pretty: true, limit: previewBodyLimit}
+
 // maybePrettyJSON formats JSON bodies with 2-space indentation when enabled.
 func maybePrettyJSON(data []byte, headers map[string][]string, pretty bool) ([]byte, bool) {
-	if !pretty || len(data) == 0 {
-		return data, false
-	}
 	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) == 0 {
+	if !pretty || len(trimmed) == 0 || len(trimmed) > prettyJSONLimit {
 		return data, false
 	}
 	ct := strings.ToLower(headerGet(headers, "content-type"))
-	looksJSON := strings.Contains(ct, "json") || trimmed[0] == '{' || trimmed[0] == '['
-	if !looksJSON {
+	if !strings.Contains(ct, "json") && trimmed[0] != '{' && trimmed[0] != '[' {
 		return data, false
 	}
 	var out bytes.Buffer
@@ -98,14 +115,13 @@ func maybePrettyJSON(data []byte, headers map[string][]string, pretty bool) ([]b
 	return out.Bytes(), true
 }
 
-// renderFormattedBody renders a request/response body with optional gzip decompression
-// and JSON pretty-printing while sanitizing all control bytes.
-func renderFormattedBody(data []byte, headers map[string][]string, label string, prettyJSON bool) string {
+// renderBody renders a body that may be binary, compressed or very long. It
+// decompresses gzip and never emits control bytes that corrupt the terminal.
+func renderBody(data []byte, headers map[string][]string, label string, opts bodyOptions) string {
 	if len(data) == 0 {
-		return lipgloss.NewStyle().Foreground(lipgloss.Color(colMuted)).Render("(" + label + ": empty)")
+		return stMuted.Render("(" + label + ": empty)")
 	}
-	notePrefix := ""
-	payload := data
+	prefix := ""
 	if enc := strings.ToLower(headerGet(headers, "content-encoding")); strings.Contains(enc, "gzip") {
 		if dec, err := tryGzip(data); err == nil {
 			note := fmt.Sprintf("[decompressed gzip %d bytes]", len(dec))
@@ -113,20 +129,140 @@ func renderFormattedBody(data []byte, headers map[string][]string, label string,
 				dec = dec[:gzipPreviewLimit]
 				note = fmt.Sprintf("[decompressed gzip: first %d bytes, truncated]", gzipPreviewLimit)
 			}
-			notePrefix = lipgloss.NewStyle().Foreground(lipgloss.Color(colMuted)).Render(note) + "\n"
-			payload = dec
+			prefix = stMuted.Render(note) + "\n"
+			data = dec
 		}
 	}
-	if pretty, ok := maybePrettyJSON(payload, headers, prettyJSON); ok {
-		payload = pretty
+	if pretty, ok := maybePrettyJSON(data, headers, opts.pretty); ok {
+		data = pretty
 	}
-	return notePrefix + renderBodyInner(payload, headers, label)
+	shown, cut := clip(data, opts.limit)
+	if isBinary(shown) || !utf8.Valid(trimPartialRune(shown, cut)) {
+		ct := sanitizeForTUI(headerGet(headers, "content-type"))
+		if ct != "" {
+			ct = " (" + ct + ")"
+		}
+		return prefix + stWarn.Render(fmt.Sprintf("[%s: %d bytes binary%s — hex preview]", label, len(data), ct)) +
+			"\n" + hexDump(shown, 16, opts.limit) + clipNote(cut, opts.limit)
+	}
+	return prefix + sanitizeForTUI(string(trimPartialRune(shown, cut))) + clipNote(cut, opts.limit)
+}
+
+// clip returns at most limit bytes of data and whether any were left out.
+func clip(data []byte, limit int) ([]byte, bool) {
+	if len(data) <= limit {
+		return data, false
+	}
+	return data[:limit], true
+}
+
+// trimPartialRune drops the bytes of a UTF-8 character that a cut split, so
+// clipped text is not mistaken for binary data.
+func trimPartialRune(data []byte, cut bool) []byte {
+	if !cut {
+		return data
+	}
+	for i := 1; i < utf8.UTFMax && i <= len(data); i++ {
+		if c := data[len(data)-i]; utf8.RuneStart(c) {
+			if !utf8.FullRune(data[len(data)-i:]) {
+				return data[:len(data)-i]
+			}
+			break
+		}
+	}
+	return data
+}
+
+func clipNote(cut bool, limit int) string {
+	if !cut {
+		return ""
+	}
+	return stMuted.Render(fmt.Sprintf("\n... truncated to the first %s", formatByteSize(limit)))
+}
+
+func headerGet(headers map[string][]string, key string) string {
+	for k, vals := range headers {
+		if strings.EqualFold(k, key) && len(vals) > 0 {
+			return vals[0]
+		}
+	}
+	return ""
+}
+
+func isBinary(data []byte) bool {
+	if bytes.IndexByte(data, 0) >= 0 {
+		return true
+	}
+	sample, _ := clip(data, 512)
+	nonPrint := 0
+	for _, b := range sample {
+		if b < 32 && b != '\t' && b != '\n' && b != '\r' {
+			nonPrint++
+		}
+		if b == 0xFF || b == 0xFE {
+			return true
+		}
+	}
+	return nonPrint > len(sample)/10
+}
+
+// sanitizeForTUI replaces every control character except tab and newline
+// with '·' so text from the network cannot drive the terminal.
+func sanitizeForTUI(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	return strings.Map(func(r rune) rune {
+		if r != '\t' && r != '\n' && unicode.IsControl(r) {
+			return '·'
+		}
+		return r
+	}, s)
+}
+
+// gzipPreviewLimit bounds decompression for display.
+const gzipPreviewLimit = viewerBodyLimit
+
+// tryGzip decompresses at most gzipPreviewLimit+1 bytes; a result longer
+// than gzipPreviewLimit means the body was truncated.
+func tryGzip(data []byte) ([]byte, error) {
+	r, err := gzip.NewReader(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	out, err := io.ReadAll(io.LimitReader(r, gzipPreviewLimit+1))
+	if err != nil && len(out) == 0 {
+		return nil, err
+	}
+	// A capture cut at the size limit ends mid-stream: show what decoded.
+	return out, nil
+}
+
+// hexDump formats up to limit bytes as offset, hex and ASCII columns.
+func hexDump(data []byte, cols, limit int) string {
+	data, _ = clip(data, limit)
+	var b strings.Builder
+	for off := 0; off < len(data); off += cols {
+		row := data[off:min(off+cols, len(data))]
+		fmt.Fprintf(&b, "%04x: ", off)
+		for _, c := range row {
+			fmt.Fprintf(&b, "%02x ", c)
+		}
+		b.WriteString(strings.Repeat("   ", cols-len(row)) + "|")
+		for _, c := range row {
+			if c < 32 || c > 126 {
+				c = '.'
+			}
+			b.WriteByte(c)
+		}
+		b.WriteString("|\n")
+	}
+	return b.String()
 }
 
 // renderRequestBlock renders a styled HTTP request section.
-func renderRequestBlock(req *model.Message, prettyJSON bool) string {
+func renderRequestBlock(req *model.Message, opts bodyOptions) string {
 	if req == nil {
-		return lipgloss.NewStyle().Foreground(lipgloss.Color(colMuted)).Render("(no request)")
+		return stMuted.Render("(no request)")
 	}
 	var b strings.Builder
 	ver := req.HTTPVersion
@@ -135,29 +271,29 @@ func renderRequestBlock(req *model.Message, prettyJSON bool) string {
 	}
 	b.WriteString(renderMethodBadge(req.Method) + " " +
 		lipgloss.NewStyle().Bold(true).Render(sanitizeForTUI(req.URL)) + " " +
-		lipgloss.NewStyle().Foreground(lipgloss.Color(colMuted)).Render(sanitizeForTUI(ver)) + "\n")
+		stMuted.Render(sanitizeForTUI(ver)) + "\n")
 	writeStyledHeaders(&b, req.Headers)
 	if len(req.Body) > 0 {
-		b.WriteString("\n" + renderFormattedBody(req.Body, req.Headers, "Request Body", prettyJSON) + "\n")
+		b.WriteString("\n" + renderBody(req.Body, req.Headers, "Request Body", opts) + "\n")
 	}
 	return b.String()
 }
 
 // renderResponseBlock renders a styled HTTP response section.
-func renderResponseBlock(resp *model.Message, prettyJSON bool) string {
+func renderResponseBlock(resp *model.Message, opts bodyOptions) string {
 	if resp == nil {
-		return lipgloss.NewStyle().Foreground(lipgloss.Color(colMuted)).Render("(no response)")
+		return stMuted.Render("(no response)")
 	}
 	var b strings.Builder
 	ver := resp.HTTPVersion
 	if ver == "" {
 		ver = "HTTP/1.1"
 	}
-	b.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color(colMuted)).Render(sanitizeForTUI(ver)) + " " +
+	b.WriteString(stMuted.Render(sanitizeForTUI(ver)) + " " +
 		renderStatusBadge(resp.StatusCode) + "\n")
 	writeStyledHeaders(&b, resp.Headers)
 	if len(resp.Body) > 0 {
-		b.WriteString("\n" + renderFormattedBody(resp.Body, resp.Headers, "Response Body", prettyJSON) + "\n")
+		b.WriteString("\n" + renderBody(resp.Body, resp.Headers, "Response Body", opts) + "\n")
 	}
 	return b.String()
 }
@@ -203,6 +339,17 @@ func buildCurlFromParts(method, rawURL, scheme, host string, headers map[string]
 		parts = append(parts, "--data-raw", quote(string(body)))
 	}
 	return strings.Join(parts, " ")
+}
+
+// copyCurlNote copies curl to the clipboard and returns the message to show.
+func copyCurlNote(curl string) string {
+	if curl == "" {
+		return "Nothing to copy"
+	}
+	if err := copyToClipboard(curl); err != nil {
+		return "Clipboard unavailable in this terminal"
+	}
+	return "✓ Copied cURL"
 }
 
 func copyToClipboard(text string) error {

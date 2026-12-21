@@ -53,14 +53,14 @@ func (p *Provider) collectSearchTerms() []string {
 	seen := make(map[string]bool)
 	var terms []string
 	for _, t := range p.Technologies {
-		term := t.Name
-		if t.Version != "" {
-			term = t.Name + " " + t.Version
+		term := strings.TrimSpace(t.Name + " " + t.Version)
+		// Names come from the scanned server, so one that looks like an
+		// option must never reach the command line.
+		if t.Name == "" || strings.HasPrefix(term, "-") || seen[term] {
+			continue
 		}
-		if !seen[term] && t.Name != "" {
-			seen[term] = true
-			terms = append(terms, term)
-		}
+		seen[term] = true
+		terms = append(terms, term)
 	}
 	return terms
 }

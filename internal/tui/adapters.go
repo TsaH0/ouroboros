@@ -57,9 +57,11 @@ func (v *repeaterView) View() string  { return v.RepeaterModel.View().Content }
 func (v *repeaterView) HelpText() string {
 	return "s/enter: send  i: edit  j/k: navigate  q: back"
 }
-func (v *repeaterView) IsEditing() bool { return v.RepeaterModel.editing }
-func (v *repeaterView) Focus()          {}
-func (v *repeaterView) Blur()           {}
+func (v *repeaterView) IsEditing() bool {
+	return v.RepeaterModel.editing || v.RepeaterModel.scopeBlocked
+}
+func (v *repeaterView) Focus() {}
+func (v *repeaterView) Blur()  {}
 func (v *repeaterView) Resize(w, h int) {
 	v.RepeaterModel.width = w
 	v.RepeaterModel.height = h
@@ -152,7 +154,7 @@ func (v *detailView) HelpText() string {
 	if v.DetailModel.editing {
 		return "tab/shift+tab: field  f5/ctrl+j: forward edited  esc: normal mode"
 	}
-	return "f: forward  d: drop  e: edit  r: repeater  q: back"
+	return "f: forward  d: drop  e: edit  m: view mode  r: repeater  q: back"
 }
 
 // IsEditing reports insert mode, so global shortcuts don't steal keystrokes.

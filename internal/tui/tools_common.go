@@ -8,6 +8,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/TsaH0/ouroboros/internal/model"
 )
@@ -42,15 +43,20 @@ func toolTick() tea.Cmd {
 }
 
 var (
-	stTitle  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(colAccent))
-	stMuted  = lipgloss.NewStyle().Foreground(lipgloss.Color(colMuted))
-	stSel    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("255")).Background(lipgloss.Color("238"))
-	stErr    = lipgloss.NewStyle().Foreground(lipgloss.Color(colRed))
-	stOK     = lipgloss.NewStyle().Foreground(lipgloss.Color(colGreen))
-	stWarn   = lipgloss.NewStyle().Foreground(lipgloss.Color(colYellow))
-	stAdd    = lipgloss.NewStyle().Foreground(lipgloss.Color("255")).Background(lipgloss.Color("22"))
-	stDel    = lipgloss.NewStyle().Foreground(lipgloss.Color("255")).Background(lipgloss.Color("52"))
-	stHeader = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("250"))
+	stTitle   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(colAccent))
+	stMuted   = lipgloss.NewStyle().Foreground(lipgloss.Color(colMuted))
+	stSel     = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("255")).Background(lipgloss.Color("238"))
+	stErr     = lipgloss.NewStyle().Foreground(lipgloss.Color(colRed))
+	stOK      = lipgloss.NewStyle().Foreground(lipgloss.Color(colGreen))
+	stWarn    = lipgloss.NewStyle().Foreground(lipgloss.Color(colYellow))
+	stAdd     = lipgloss.NewStyle().Foreground(lipgloss.Color("255")).Background(lipgloss.Color("22"))
+	stDel     = lipgloss.NewStyle().Foreground(lipgloss.Color("255")).Background(lipgloss.Color("52"))
+	stTab     = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("255")).Background(lipgloss.Color(colAccent))
+	stInsert  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("205"))
+	stTabIdle = lipgloss.NewStyle().Foreground(lipgloss.Color("248"))
+	stStrong  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("255"))
+	stBar     = lipgloss.NewStyle().Background(lipgloss.Color("236"))
+	stHeader  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("250"))
 )
 
 // listWindow returns the [start, end) slice of n rows that keeps cursor
@@ -84,12 +90,23 @@ func renderRows(rows []string, cursor, height, width int) string {
 	return b.String()
 }
 
+// truncate shortens s to w terminal cells, ending in "…". It counts wide
+// characters correctly and keeps ANSI styling intact.
+func truncate(s string, w int) string {
+	if w <= 0 {
+		return s
+	}
+	return ansi.Truncate(s, w, "…")
+}
+
 func padRight(s string, w int) string {
 	if pad := w - lipgloss.Width(s); pad > 0 {
 		return s + strings.Repeat(" ", pad)
 	}
 	return s
 }
+
+func clamp(v, lo, hi int) int { return max(lo, min(v, hi)) }
 
 func clampCursor(c, n int) int {
 	if n == 0 {

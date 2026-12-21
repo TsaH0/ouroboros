@@ -2,11 +2,13 @@ package recon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 // ProgressUpdate is sent to the UI to show provider progress.
@@ -56,9 +58,30 @@ func (e *Engine) SetDefaultTimeout(d time.Duration) {
 	e.defaultTimeout = d
 }
 
+// ValidateTarget trims target and rejects values the external tools would not
+// read as a single host or URL: one starting with "-" would be taken as a
+// command-line option.
+func ValidateTarget(target string) (string, error) {
+	target = strings.TrimSpace(target)
+	switch {
+	case target == "":
+		return "", errors.New("recon target is empty")
+	case strings.HasPrefix(target, "-"):
+		return "", fmt.Errorf("recon target %q must not start with '-'", target)
+	case strings.ContainsFunc(target, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }):
+		return "", fmt.Errorf("recon target %q must be a single host or URL", target)
+	}
+	return target, nil
+}
+
 // Run executes the recon pipeline. Independent providers run concurrently;
 // summary-aware enrichers run afterward with the normalized initial results.
 func (e *Engine) Run(ctx context.Context, target string) (*ReconSummary, error) {
+	target, err := ValidateTarget(target)
+	if err != nil {
+		return nil, err
+	}
+
 	// Check cache first.
 	if cached, ok := e.cache.Get(target); ok {
 		return cached, nil

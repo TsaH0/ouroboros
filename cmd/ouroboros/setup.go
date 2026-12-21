@@ -14,6 +14,10 @@ import (
 	"github.com/TsaH0/ouroboros/internal/store"
 )
 
+// defaultProxyAddr accepts local clients only: an intercepting proxy open to
+// the network would relay, and record, anyone's traffic.
+const defaultProxyAddr = "127.0.0.1:8080"
+
 // coreFlags are shared by the TUI and the headless runner.
 type coreFlags struct {
 	proxyAddr   *string
@@ -29,7 +33,7 @@ type coreFlags struct {
 
 func addCoreFlags(fs *flag.FlagSet) *coreFlags {
 	return &coreFlags{
-		proxyAddr:   fs.String("proxy-addr", ":8080", "Proxy listen address"),
+		proxyAddr:   fs.String("proxy-addr", defaultProxyAddr, "Proxy listen address (use :8080 to accept other devices on your network)"),
 		dbPath:      fs.String("db", "", "SQLite database path (default: ~/.config/ouroboros/ouroboros.db)"),
 		memory:      fs.Bool("memory", false, "Use in-memory store instead of SQLite"),
 		noHTTP2:     fs.Bool("no-http2", false, "Do not offer HTTP/2 to intercepted clients"),

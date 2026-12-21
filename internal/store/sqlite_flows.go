@@ -323,7 +323,7 @@ func (s *SQLiteStore) ListRecentFlows(ctx context.Context, limit int) ([]*model.
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, partialFromSummary(sum))
+		out = append(out, sum.PartialFlow())
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -332,25 +332,6 @@ func (s *SQLiteStore) ListRecentFlows(ctx context.Context, limit int) ([]*model.
 		out[i], out[j] = out[j], out[i]
 	}
 	return out, nil
-}
-
-// partialFromSummary builds a metadata-only flow for tables.
-func partialFromSummary(s model.FlowSummary) *model.Flow {
-	f := &model.Flow{
-		ID: s.ID, StartTime: s.StartTime, Duration: s.Duration, Scheme: s.Scheme,
-		Host: s.Host, Error: s.Error, ScopeStatus: s.ScopeStatus, State: s.State,
-		Tags: s.Tags, Notes: s.Notes, Source: s.Source, Protocol: s.Protocol,
-		ParentFlowID: s.ParentID, Partial: true,
-	}
-	if s.Method != "" || s.URL != "" {
-		f.Request = &model.Message{Method: s.Method, URL: s.URL}
-	}
-	if s.Status != 0 {
-		f.Response = &model.Message{StatusCode: s.Status}
-	}
-	sc := s
-	f.Summary = &sc
-	return f
 }
 
 const summaryCols = `id, start_time, duration_ns, scheme, host,

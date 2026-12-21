@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"flag"
 	"log"
 	"net"
 	"net/http"
@@ -52,5 +53,26 @@ func TestStartProxyServesAndLogsToTheGivenLogger(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusTeapot {
 		t.Fatalf("status = %d, want 418", resp.StatusCode)
+	}
+}
+
+// The proxy used to listen on every interface by default, which let anyone on
+// the same network relay traffic through it.
+func TestDefaultProxyAddressIsLocalOnly(t *testing.T) {
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	core := addCoreFlags(fs)
+	if err := fs.Parse(nil); err != nil {
+		t.Fatal(err)
+	}
+	if w := exposureWarning(*core.proxyAddr); w != "" {
+		t.Fatalf("default address %s is reachable from the network", *core.proxyAddr)
+	}
+	for addr, exposed := range map[string]bool{
+		"127.0.0.1:8080": false, "[::1]:8080": false, "localhost:8080": false,
+		":8080": true, "0.0.0.0:8080": true, "[::]:8080": true, "192.168.1.5:8080": true,
+	} {
+		if got := exposureWarning(addr) != ""; got != exposed {
+			t.Errorf("exposureWarning(%q) warned = %v, want %v", addr, got, exposed)
+		}
 	}
 }

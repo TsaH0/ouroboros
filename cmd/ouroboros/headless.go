@@ -81,6 +81,9 @@ func runHeadless(args []string) int {
 		return 1
 	}
 	logger.Printf("headless engine: proxy on %s (Ctrl+C to stop)", srv.Addr)
+	if w := exposureWarning(srv.Addr); w != "" {
+		logger.Print(w)
+	}
 	<-ctx.Done()
 	shutdownCtx, sc := context.WithTimeout(context.Background(), 5*time.Second)
 	defer sc()
@@ -98,7 +101,11 @@ func runHeadless(args []string) int {
 		if findings == nil {
 			findings = []*model.Finding{} // "[]", not "null", for CI parsers
 		}
-		b, _ := json.MarshalIndent(findings, "", "  ")
+		b, err := json.MarshalIndent(findings, "", "  ")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: encode findings: %v\n", err)
+			return 1
+		}
 		if err := os.WriteFile(*findingsJSON, b, 0o600); err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			return 1
@@ -114,9 +121,9 @@ func exitCodeFor(findings []*model.Finding, failOn string) int {
 	if failOn == "" {
 		return 0
 	}
-	min := model.Severity(failOn).Rank()
+	threshold := model.Severity(failOn).Rank()
 	for _, f := range findings {
-		if f.Status != model.FindingFalsePositive && f.Severity.Rank() >= min {
+		if f.Status != model.FindingFalsePositive && f.Severity.Rank() >= threshold {
 			return 1
 		}
 	}

@@ -1,8 +1,6 @@
 package workspace
 
 import (
-	"strings"
-
 	"charm.land/lipgloss/v2"
 )
 
@@ -13,7 +11,6 @@ const (
 	LayoutLeaf   LayoutKind = iota // single pane
 	LayoutHSplit                   // horizontal split (left/right)
 	LayoutVSplit                   // vertical split (top/bottom)
-	LayoutGrid                     // 2x2 grid
 )
 
 // Layout is a node in the layout tree.
@@ -49,15 +46,6 @@ func (l *Layout) Panes() []*Pane {
 		}
 		return nil
 	case LayoutHSplit, LayoutVSplit:
-		var panes []*Pane
-		if l.Left != nil {
-			panes = append(panes, l.Left.Panes()...)
-		}
-		if l.Right != nil {
-			panes = append(panes, l.Right.Panes()...)
-		}
-		return panes
-	case LayoutGrid:
 		var panes []*Pane
 		if l.Left != nil {
 			panes = append(panes, l.Left.Panes()...)
@@ -114,15 +102,6 @@ func (l *Layout) Resize(width, height int) {
 		if l.Right != nil {
 			l.Right.Resize(width, bottomH)
 		}
-	case LayoutGrid:
-		halfW := width / 2
-		halfH := height / 2
-		if l.Left != nil {
-			l.Left.Resize(halfW, halfH)
-		}
-		if l.Right != nil {
-			l.Right.Resize(halfW, halfH)
-		}
 	}
 }
 
@@ -144,55 +123,8 @@ func (l *Layout) Render() string {
 		top := l.Left.Render()
 		bottom := l.Right.Render()
 		return lipgloss.JoinVertical(lipgloss.Left, top, bottom)
-	case LayoutGrid:
-		topLeft := l.Left.Render()
-		topRight := l.Right.Render()
-		return lipgloss.JoinHorizontal(lipgloss.Top, topLeft, topRight)
 	}
 	return ""
-}
-
-// joinHorizontal joins two rendered panes side by side (legacy fallback).
-func joinHorizontal(left, right string) string {
-	leftLines := splitLines(left)
-	rightLines := splitLines(right)
-
-	maxLines := len(leftLines)
-	if len(rightLines) > maxLines {
-		maxLines = len(rightLines)
-	}
-
-	for len(leftLines) < maxLines {
-		leftLines = append(leftLines, "")
-	}
-	for len(rightLines) < maxLines {
-		rightLines = append(rightLines, "")
-	}
-
-	leftWidth := 0
-	for _, line := range leftLines {
-		if w := lipgloss.Width(line); w > leftWidth {
-			leftWidth = w
-		}
-	}
-
-	var result []string
-	for i := 0; i < maxLines; i++ {
-		l := leftLines[i]
-		r := rightLines[i]
-		if pad := leftWidth - lipgloss.Width(l); pad > 0 {
-			l += strings.Repeat(" ", pad)
-		}
-		result = append(result, l+r)
-	}
-	return strings.Join(result, "\n")
-}
-
-func splitLines(s string) []string {
-	if s == "" {
-		return nil
-	}
-	return strings.Split(s, "\n")
 }
 
 // paneAt returns the leaf pane containing (x,y) within the given bounds.

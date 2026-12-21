@@ -29,8 +29,8 @@ import (
 	"sync"
 	"time"
 
+	"go.starlark.net/lib/json"
 	"go.starlark.net/starlark"
-	"go.starlark.net/starlarkjson"
 	"go.starlark.net/syntax"
 
 	"github.com/TsaH0/ouroboros/internal/audit"
@@ -374,7 +374,7 @@ func predeclared(e *Extension) starlark.StringDict {
 		})
 	}
 	return starlark.StringDict{
-		"json": starlarkjson.Module,
+		"json": json.Module,
 		"log": starlark.NewBuiltin("log", func(_ *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kw []starlark.Tuple) (starlark.Value, error) {
 			var parts []string
 			for _, a := range args {

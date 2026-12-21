@@ -71,6 +71,7 @@ type Engine struct {
 
 	ExtErrors []error
 
+	logf      func(format string, args ...any)
 	mu        sync.Mutex
 	stops     []func()
 	closeOnce sync.Once
@@ -84,6 +85,7 @@ func New(ctx context.Context, st store.Store, cfg Config) (*Engine, error) {
 	}
 	e := &Engine{
 		Store:        st,
+		logf:         logf,
 		Bus:          bus.New(),
 		Sitemap:      sitemap.New(),
 		Logger:       logger.New(logger.DefaultCapacity),
@@ -93,15 +95,18 @@ func New(ctx context.Context, st store.Store, cfg Config) (*Engine, error) {
 	}
 	e.Scope = scope.NewManager(st)
 	if err := e.Scope.Load(ctx); err != nil {
+		// Not the same as having no rules: the default would widen the scope.
 		logf("warning: load scope rules: %v", err)
-	}
-	if len(e.Scope.Rules()) == 0 {
-		_, _ = e.Scope.AddRule(ctx, scope.Rule{
+	} else if len(e.Scope.Rules()) == 0 {
+		if _, err := e.Scope.AddRule(ctx, scope.Rule{
 			Kind: scope.RuleKindHost, Pattern: "*", MatchMode: scope.MatchModeWildcard,
 			Action: scope.ActionInclude, Enabled: true, Note: "Default wildcard scope (* all hosts)",
-		})
+		}); err != nil {
+			logf("warning: add default scope rule: %v", err)
+		}
 	}
 	e.Proxy = proxy.New(st, e.Bus, e.Scope, intercept.NewMatcher(nil))
+	e.Proxy.SetLogf(logf)
 	if cfg.LoadCA {
 		ca, err := proxy.LoadOrGenerateCA()
 		if err != nil {
@@ -181,16 +186,32 @@ func (e *Engine) seed(ctx context.Context) {
 	}
 	if runs, err := e.Store.ListRecon(ctx); err == nil {
 		for _, r := range runs {
-			e.AddReconSummary(r)
+			e.addDiscovered(r)
 		}
 	}
 }
 
-// AddReconSummary adds recon-discovered URLs to the sitemap.
-func (e *Engine) AddReconSummary(r *recon.ReconSummary) {
+// RecordRecon stores a finished recon run and adds its URLs to the sitemap.
+// Recording the same run again (a cached result) does not store it twice.
+func (e *Engine) RecordRecon(ctx context.Context, r *recon.ReconSummary) error {
 	if r == nil {
-		return
+		return nil
 	}
+	e.addDiscovered(r)
+	last, err := e.Store.GetRecon(ctx, r.Target)
+	if err != nil {
+		return fmt.Errorf("read previous recon run: %w", err)
+	}
+	if last != nil && last.CreatedAt.Equal(r.CreatedAt) {
+		return nil
+	}
+	if err := e.Store.SaveRecon(ctx, r); err != nil {
+		return fmt.Errorf("save recon run: %w", err)
+	}
+	return nil
+}
+
+func (e *Engine) addDiscovered(r *recon.ReconSummary) {
 	for _, ep := range r.Endpoints {
 		e.Sitemap.AddDiscovered(ep.URL)
 	}
@@ -233,7 +254,9 @@ func (e *Engine) RecordFlow(f *model.Flow) {
 	if f.ID == "" {
 		f.ID = proxy.NewID()
 	}
-	_ = e.Store.SaveFlow(context.Background(), f)
+	if err := e.Store.SaveFlow(context.Background(), f); err != nil {
+		e.logf("engine: flow %s was not saved: %v", f.ID, err)
+	}
 	e.Bus.Publish(msg.FlowCompleted{Flow: f})
 }
 

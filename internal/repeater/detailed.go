@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/rand"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -72,7 +71,7 @@ func (s *HTTPService) SetRecorder(r Recorder) {
 // SetSessionHandler applies session-handling rules to every send.
 func (s *HTTPService) SetSessionHandler(h *session.Handler) { s.sessions.Store(h) }
 
-func newID() string { return ulid.MustNew(ulid.Now(), rand.Reader).String() }
+func newID() string { return ulid.Make().String() }
 
 func (s *HTTPService) record(f *model.Flow) {
 	if r := s.recorder.Load(); r != nil {
@@ -183,17 +182,19 @@ func (s *HTTPService) Send(ctx context.Context, parent *model.Flow, edits Edits,
 		return nil, fmt.Errorf("send request: %w", err)
 	}
 	defer resp.Body.Close()
-	limit := s.maxRespBytes
-	if limit <= 0 {
-		limit = DefaultMaxResponseBytes
-	}
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, limit))
+	respBody, truncated, err := s.readBody(resp.Body)
 	mu.Lock()
 	t.Total = time.Since(start)
 	timing := t
 	mu.Unlock()
 	if err != nil {
-		return nil, fmt.Errorf("read response body: %w", err)
+		err = fmt.Errorf("read response body: %w", err)
+		flow.State, flow.Error, flow.Duration = model.FlowFailed, err.Error(), timing.Total
+		s.record(flow)
+		return nil, err
+	}
+	if truncated {
+		flow.AddTag(model.TagResponseTruncated)
 	}
 	msg := &model.Message{StatusCode: resp.StatusCode, HTTPVersion: formatHTTPVersion(resp.ProtoMajor, resp.ProtoMinor),
 		Headers: cloneHeaders(resp.Header), Body: respBody}
@@ -293,12 +294,8 @@ func (s *HTTPService) SendRaw(ctx context.Context, target RawTarget, raw []byte,
 		return nil, err
 	}
 	wrote := time.Now()
-	limit := s.maxRespBytes
-	if limit <= 0 {
-		limit = DefaultMaxResponseBytes
-	}
 	var rawResp bytes.Buffer
-	tee := io.TeeReader(conn, &limitedBuffer{buf: &rawResp, max: int(limit) + 64<<10})
+	tee := io.TeeReader(conn, &limitedBuffer{buf: &rawResp, max: int(s.respLimit()) + 64<<10})
 	br := bufio.NewReader(&firstByte{r: tee, onFirst: func() { t.TTFB = time.Since(wrote) }})
 	method := "GET"
 	if i := bytes.IndexByte(raw, ' '); i > 0 {
@@ -308,7 +305,7 @@ func (s *HTTPService) SendRaw(ctx context.Context, target RawTarget, raw []byte,
 	if err != nil {
 		return nil, fmt.Errorf("read response: %w", err)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, limit))
+	body, truncated, err := s.readBody(resp.Body)
 	resp.Body.Close()
 	t.Total = time.Since(start)
 	if err != nil && len(body) == 0 {
@@ -320,6 +317,9 @@ func (s *HTTPService) SendRaw(ctx context.Context, target RawTarget, raw []byte,
 	flow := &model.Flow{ID: newID(), StartTime: start, Duration: t.Total, Scheme: scheme, Host: target.Host,
 		Source: model.SourceRepeater, Protocol: model.ProtoHTTP1, Request: reqMsg, Response: msg,
 		State: model.FlowCompleted, ParentFlowID: parentID}
+	if truncated {
+		flow.AddTag(model.TagResponseTruncated)
+	}
 	if s.scope != nil {
 		flow.ScopeStatus = s.scope.Status(u)
 	}

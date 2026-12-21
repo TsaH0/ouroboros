@@ -3,9 +3,9 @@ package proxy
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -70,6 +70,7 @@ type Options struct {
 // event bus and receives intercept decisions through method calls.
 type Proxy struct {
 	store         store.Store
+	logf          func(format string, args ...any)
 	bus           atomic.Pointer[bus.Bus]
 	scope         scope.Service
 	interceptSvc  atomic.Pointer[interceptHolder]
@@ -102,6 +103,7 @@ type respInterceptHolder struct{ svc intercept.ResponseService }
 func New(s store.Store, b *bus.Bus, sc scope.Service, is intercept.Service) *Proxy {
 	pxy := &Proxy{
 		store:         s,
+		logf:          log.Printf,
 		scope:         sc,
 		maxBodyBytes:  DefaultMaxBodyBytes,
 		maxWSCapture:  1 << 20,
@@ -150,6 +152,10 @@ func (p *Proxy) Close() {
 func (p *Proxy) SetCA(ca *CACert) {
 	p.ca = ca
 }
+
+// SetLogf sets where non-fatal errors, such as a flow that could not be saved,
+// are reported (default log.Printf). Call it before serving.
+func (p *Proxy) SetLogf(logf func(format string, args ...any)) { p.logf = logf }
 
 // SetBus replaces the event bus the proxy publishes to.
 func (p *Proxy) SetBus(b *bus.Bus) { p.bus.Store(b) }
@@ -296,14 +302,20 @@ func forwardBody(head []byte, truncated bool, rest io.Reader) io.Reader {
 	return bytes.NewReader(head)
 }
 
-// waitFor pauses until a decision arrives on the channel registered for id,
-// the context ends, the proxy closes, or the 5-minute safety timer expires.
-func waitFor[T any](p *Proxy, ctx context.Context, m *sync.Map, id string, drop T) (T, string) {
+// interceptTimeout bounds how long a paused message waits for a decision.
+const interceptTimeout = 5 * time.Minute
+
+// waitFor publishes event and pauses until a decision for id arrives, the
+// context ends, the proxy closes, or interceptTimeout passes; in the last
+// three cases it returns drop and the reason. The channel is registered before
+// the event goes out, so even an immediate decision is received.
+func waitFor[T any](ctx context.Context, p *Proxy, m *sync.Map, id string, drop T, event any) (T, string) {
 	ch := make(chan T, 1)
 	m.Store(id, ch)
 	defer m.Delete(id)
+	p.publish(event)
 
-	timer := time.NewTimer(5 * time.Minute)
+	timer := time.NewTimer(interceptTimeout)
 	defer timer.Stop()
 
 	select {
@@ -316,11 +328,6 @@ func waitFor[T any](p *Proxy, ctx context.Context, m *sync.Map, id string, drop 
 	case <-timer.C:
 		return drop, "intercept timeout"
 	}
-}
-
-// waitForIntercept pauses a request until the UI forwards/drops it.
-func (p *Proxy) waitForIntercept(ctx context.Context, flowID string) (InterceptResult, string) {
-	return waitFor(p, ctx, &p.interceptCh, flowID, InterceptResult{Action: "drop"})
 }
 
 // decideOn delivers a decision without blocking: the channel holds one, the
@@ -401,7 +408,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	}
 
 	flow := &model.Flow{
-		ID:         newULID(),
+		ID:         NewID(),
 		StartTime:  start,
 		ClientAddr: r.RemoteAddr,
 		Scheme:     "https",
@@ -484,15 +491,16 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	flow.State = model.FlowCompleted
 	flow.Duration = time.Since(start)
 	if p.passThrough(host) {
-		flow.Tags = append(flow.Tags, "pass-through")
+		flow.AddTag(model.TagPassThrough)
 	}
-	p.finalizeFlow(flow, nil)
+	p.finalizeFlow(flow)
 }
 
+// failFlow records flow as failed with reason.
 func (p *Proxy) failFlow(flow *model.Flow, reason string) {
 	flow.Error = reason
 	flow.State = model.FlowFailed
-	p.finalizeFlow(flow, nil)
+	p.finalizeFlow(flow)
 }
 
 func closeWriteOrClose(c net.Conn) {
@@ -503,18 +511,24 @@ func closeWriteOrClose(c net.Conn) {
 	_ = c.Close()
 }
 
-func (p *Proxy) finalizeFlow(flow *model.Flow, resp *model.Message) {
-	if resp != nil {
-		flow.Response = resp
-	}
+// finalizeFlow stores a finished flow and announces it.
+func (p *Proxy) finalizeFlow(flow *model.Flow) {
 	if flow.State == "" {
 		flow.State = model.FlowCompleted
 	}
 	if flow.Duration == 0 {
 		flow.Duration = time.Since(flow.StartTime)
 	}
-	_ = p.store.SaveFlow(context.Background(), flow)
+	p.saveFlow(flow)
 	p.publish(msg.FlowCompleted{Flow: flow})
+}
+
+// saveFlow stores flow even if the client has gone away. Traffic must keep
+// moving when the store fails, so the error is reported rather than returned.
+func (p *Proxy) saveFlow(flow *model.Flow) {
+	if err := p.store.SaveFlow(context.Background(), flow); err != nil {
+		p.logf("proxy: flow %s was not saved: %v", flow.ID, err)
+	}
 }
 
 func (p *Proxy) publish(e any) {
@@ -523,13 +537,9 @@ func (p *Proxy) publish(e any) {
 	}
 }
 
-func newULID() string {
-	now := time.Now()
-	return ulid.MustNew(ulid.Timestamp(now), rand.Reader).String()
-}
-
-// NewID returns a new time-ordered flow ID (a ULID).
-func NewID() string { return newULID() }
+// NewID returns a new flow or frame ID (a ULID). IDs sort in creation order,
+// also within the same millisecond: listings rely on that.
+func NewID() string { return ulid.Make().String() }
 
 func cloneHeaders(h http.Header) map[string][]string {
 	if h == nil {

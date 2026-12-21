@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -56,6 +57,11 @@ func (v *repeaterTabsView) AddTab(flow *model.Flow) {
 	v.cur = len(v.tabs) - 1
 }
 
+func (v *repeaterTabsView) closeTab() {
+	v.tabs = slices.Delete(v.tabs, v.cur, v.cur+1)
+	v.cur = clampCursor(v.cur, len(v.tabs))
+}
+
 func (v *repeaterTabsView) tab() *repTab {
 	if len(v.tabs) == 0 {
 		return nil
@@ -92,21 +98,13 @@ func (v *repeaterTabsView) SelectedFlow() *model.Flow {
 	if t.histIdx >= 0 && t.histIdx < len(t.hist) && t.hist[t.histIdx].flow != nil {
 		return t.hist[t.histIdx].flow
 	}
-	f := &model.Flow{Request: &model.Message{}}
-	if t.m.flow != nil {
-		c := *t.m.flow
-		f = &c
-	}
-	e := t.m.currentEdits()
-	f.Request = &model.Message{Method: e.Method, URL: e.URL, Headers: e.Headers, Body: e.Body, HTTPVersion: "HTTP/1.1"}
-	f.Response = t.m.resp
-	return f
+	return repeaterFlow(&t.m)
 }
 
 // LoadRequest replaces the current tab's request (used by $EDITOR).
 func (v *repeaterTabsView) LoadRequest(r *model.Message) {
 	if t := v.tab(); t != nil {
-		t.m.loadRequest(r)
+		t.m.load(r, false)
 	}
 }
 
@@ -116,9 +114,9 @@ func (v *repeaterTabsView) showHist(t *repTab, i int) {
 	}
 	t.histIdx = i
 	h := t.hist[i]
-	t.m.loadRequest(&model.Message{Method: h.edits.Method, URL: h.edits.URL, Headers: h.edits.Headers, Body: h.edits.Body})
+	t.m.load(messageFromEdits(h.edits), t.m.flow.HasTag(model.TagRequestTruncated))
 	t.m.respDuration, t.m.timing = h.dur, h.timing
-	setRepeaterResponse(&t.m, h.resp, h.err)
+	t.m.setResponse(h.resp, h.err, h.flow.HasTag(model.TagResponseTruncated))
 }
 
 func (v *repeaterTabsView) Update(msg tea.Msg) (workspace.View, tea.Cmd) {
@@ -164,20 +162,18 @@ func (v *repeaterTabsView) Update(msg tea.Msg) (workspace.View, tea.Cmd) {
 			v.cur = (v.cur + len(v.tabs) - 1) % len(v.tabs)
 			return v, nil
 		case "t":
-			src := t.m.flow
-			v.AddTab(src)
-			if src != nil {
-				v.tab().m.loadRequest(v.SelectedFlowRequest(t))
+			// Duplicate the tab with its request as currently edited.
+			v.AddTab(t.m.flow)
+			if t.m.flow != nil {
+				v.tab().m.load(messageFromEdits(t.m.currentEdits()), t.m.flow.HasTag(model.TagRequestTruncated))
 			}
 			return v, nil
 		case "X":
-			v.tabs = append(v.tabs[:v.cur], v.tabs[v.cur+1:]...)
-			v.cur = clampCursor(v.cur, len(v.tabs))
+			v.closeTab()
 			return v, nil
 		case "q":
 			if len(v.tabs) > 1 {
-				v.tabs = append(v.tabs[:v.cur], v.tabs[v.cur+1:]...)
-				v.cur = clampCursor(v.cur, len(v.tabs))
+				v.closeTab()
 				return v, nil
 			}
 		case "<", ",":
@@ -208,10 +204,8 @@ func (v *repeaterTabsView) Update(msg tea.Msg) (workspace.View, tea.Cmd) {
 	return v, stampRepeaterOrigin(cmd, t.id)
 }
 
-// SelectedFlowRequest returns tab t's request as currently edited.
-func (v *repeaterTabsView) SelectedFlowRequest(t *repTab) *model.Message {
-	e := t.m.currentEdits()
-	return &model.Message{Method: e.Method, URL: e.URL, Headers: e.Headers, Body: e.Body}
+func messageFromEdits(e repeater.Edits) *model.Message {
+	return &model.Message{Method: e.Method, URL: e.URL, Headers: e.Headers, Body: e.Body, HTTPVersion: "HTTP/1.1"}
 }
 
 func (v *repeaterTabsView) View() string {

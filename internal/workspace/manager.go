@@ -2,20 +2,19 @@ package workspace
 
 import (
 	"fmt"
+	"slices"
 	"time"
 
 	"charm.land/bubbles/v2/key"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 )
 
 // StatusBar holds dynamic status information for the workspace footer.
 type StatusBar struct {
-	FocusedPane string
 	ProxyStatus string
-	ReconStatus string
 	ScopeInfo   string
-	Time        string
 }
 
 // Command identifies a workspace-level action requested by a key sequence.
@@ -49,7 +48,6 @@ type Manager struct {
 	height           int
 	waitingForWindow bool // Ctrl+w prefix active
 	zoomed           bool
-	globalHelp       string
 }
 
 // NewManager creates a new workspace manager.
@@ -96,6 +94,30 @@ func (m *Manager) SplitVSplit(v View) *Pane {
 	return m.split(LayoutVSplit, v)
 }
 
+// Smallest pane that is still comfortable to use when Open places a view.
+const (
+	minPaneWidth  = 70
+	minPaneHeight = 14
+)
+
+// Open places v where the focused pane has room: beside it, else below it.
+// If neither half would be usable, v fills the workspace (zoomed) and the
+// other panes stay a focus change or an unzoom away.
+func (m *Manager) Open(v View) *Pane {
+	focused := m.FocusedPane()
+	if focused == nil {
+		return m.AddPane(v)
+	}
+	switch {
+	case m.width == 0, focused.Width >= 2*minPaneWidth: // size not known yet, or wide
+		return m.SplitHSplit(v)
+	case focused.Height >= 2*minPaneHeight:
+		return m.SplitVSplit(v)
+	}
+	m.zoomed = true
+	return m.SplitVSplit(v)
+}
+
 func (m *Manager) split(kind LayoutKind, v View) *Pane {
 	if m.layout == nil {
 		return m.AddPane(v)
@@ -107,10 +129,11 @@ func (m *Manager) split(kind LayoutKind, v View) *Pane {
 	}
 
 	newPane := &Pane{
-		ID:     v.ID(),
-		View:   v,
-		Width:  focused.Width,
-		Height: focused.Height,
+		ID:      v.ID(),
+		View:    v,
+		Focused: true,
+		Width:   focused.Width,
+		Height:  focused.Height,
 	}
 
 	// Find the leaf node containing the focused pane and replace it with a split.
@@ -167,6 +190,7 @@ func (m *Manager) ClosePane(id string) {
 	if len(m.layout.Panes()) <= 1 {
 		m.layout = nil
 		m.focusedID = ""
+		m.zoomed = false
 		return
 	}
 	m.layout = m.removeLeaf(m.layout, id)
@@ -174,6 +198,9 @@ func (m *Manager) ClosePane(id string) {
 		if panes := m.layout.Panes(); len(panes) > 0 {
 			m.focusPane(panes[0].ID)
 		}
+	}
+	if len(m.layout.Panes()) == 1 {
+		m.zoomed = false
 	}
 	m.Resize(m.width, m.height)
 }
@@ -221,40 +248,26 @@ func (m *Manager) CloseAllButFocused() {
 	}
 	m.layout = NewLeaf(focused)
 	focused.Focused = true
+	m.zoomed = false
 	m.Resize(m.width, m.height)
 }
 
 // FocusNext moves focus to the next pane in the layout.
-func (m *Manager) FocusNext() {
-	panes := m.layout.Panes()
-	if len(panes) < 2 {
-		return
-	}
-	for i, p := range panes {
-		if p.ID == m.focusedID {
-			next := (i + 1) % len(panes)
-			m.focusPane(panes[next].ID)
-			return
-		}
-	}
-	// Fallback: focus first.
-	m.focusPane(panes[0].ID)
-}
+func (m *Manager) FocusNext() { m.cycleFocus(1) }
 
 // FocusPrev moves focus to the previous pane.
-func (m *Manager) FocusPrev() {
+func (m *Manager) FocusPrev() { m.cycleFocus(-1) }
+
+func (m *Manager) cycleFocus(step int) {
+	if m.layout == nil {
+		return
+	}
 	panes := m.layout.Panes()
 	if len(panes) < 2 {
 		return
 	}
-	for i, p := range panes {
-		if p.ID == m.focusedID {
-			prev := (i - 1 + len(panes)) % len(panes)
-			m.focusPane(panes[prev].ID)
-			return
-		}
-	}
-	m.focusPane(panes[0].ID)
+	i := slices.IndexFunc(panes, func(p *Pane) bool { return p.ID == m.focusedID })
+	m.focusPane(panes[(max(i, 0)+step+len(panes))%len(panes)].ID)
 }
 
 // FocusLeft moves focus to the pane to the left (in a horizontal split).
@@ -307,9 +320,6 @@ func (m *Manager) ToggleZoom() {
 
 // Zoomed reports whether the focused pane fills the workspace.
 func (m *Manager) Zoomed() bool { return m.zoomed }
-
-// SetGlobalHelp replaces the workspace-wide key hints in the help bar.
-func (m *Manager) SetGlobalHelp(s string) { m.globalHelp = s }
 
 // Update dispatches a message to all panes and handles keyboard routing.
 func (m *Manager) Update(msg tea.Msg) tea.Cmd {
@@ -428,9 +438,20 @@ func (m *Manager) dispatchToAll(msg tea.Msg) tea.Cmd {
 func (m *Manager) Resize(width, height int) {
 	m.width = width
 	m.height = height
-	if m.layout != nil {
-		// Reserve 2 lines: help bar + status bar.
-		m.layout.Resize(width, height-2)
+	if m.layout == nil {
+		return
+	}
+	m.layout.Resize(width, height-chromeHeight)
+	m.fitZoomed()
+}
+
+// chromeHeight is the help bar plus the status bar.
+const chromeHeight = 2
+
+// fitZoomed gives the focused pane the whole workspace while zoomed.
+func (m *Manager) fitZoomed() {
+	if p := m.FocusedPane(); m.zoomed && p != nil {
+		NewLeaf(p).Resize(m.width, m.height-chromeHeight)
 	}
 }
 
@@ -441,11 +462,8 @@ func (m *Manager) View() string {
 	}
 
 	focused := m.FocusedPane()
-	content := ""
+	var content string
 	if m.zoomed && focused != nil {
-		if focused.Width != m.width || focused.Height != m.height-2 {
-			NewLeaf(focused).Resize(m.width, m.height-2)
-		}
 		content = focused.Render()
 	} else {
 		content = m.layout.Render()
@@ -456,24 +474,19 @@ func (m *Manager) View() string {
 	if focused != nil {
 		helpText = focused.View.HelpText()
 	}
-	workspaceKeys := m.globalHelp
-	if workspaceKeys == "" {
-		workspaceKeys = "^h/j/k/l:focus ^w:split 1-9:tools ^p:palette ^s:send-to z:zoom ?:help"
-	}
+	const workspaceKeys = "^h/j/k/l:focus ^w:split 1-9:tools ^p:palette ^s:send-to z:zoom ?:help"
 	if helpText != "" {
 		helpText += "  "
 	}
 	helpText += workspaceKeys
-	helpBar := lipgloss.NewStyle().
-		Width(m.width).
-		Background(lipgloss.Color("236")).
-		Foreground(lipgloss.Color("250")).
-		Render(helpText)
 
 	// Status bar.
 	focusedTitle := ""
 	if focused != nil {
 		focusedTitle = focused.View.Title()
+	}
+	if n := len(m.layout.Panes()); m.zoomed && n > 1 {
+		focusedTitle += fmt.Sprintf(" [zoomed, %d panes, z: show all]", n)
 	}
 	statusText := fmt.Sprintf(" %s | proxy: %s | scope: %s | %s",
 		focusedTitle,
@@ -481,13 +494,17 @@ func (m *Manager) View() string {
 		m.status.ScopeInfo,
 		time.Now().Format("15:04:05"),
 	)
-	statusBar := lipgloss.NewStyle().
+	return content + "\n" + m.bar(helpText) + "\n" + m.bar(statusText)
+}
+
+// bar renders one full-width line. Longer text is cut: a wrapped bar would
+// push the panes off the screen.
+func (m *Manager) bar(text string) string {
+	return lipgloss.NewStyle().
 		Width(m.width).
 		Background(lipgloss.Color("236")).
 		Foreground(lipgloss.Color("250")).
-		Render(statusText)
-
-	return content + "\n" + helpBar + "\n" + statusBar
+		Render(ansi.Truncate(text, m.width, "…"))
 }
 
 // focusPane sets focus to the pane with the given ID.
@@ -502,7 +519,10 @@ func (m *Manager) focusPane(id string) {
 		}
 	}
 	m.focusedID = id
-	m.status.FocusedPane = id
+	if m.zoomed {
+		m.layout.Resize(m.width, m.height-chromeHeight) // the old pane returns to its slot
+		m.fitZoomed()
+	}
 }
 
 // FocusPane sets focus to the pane with the given ID (public).
@@ -518,6 +538,9 @@ func (m *Manager) paneAt(x, y int) *Pane {
 	}
 	if y >= m.height-2 || x < 0 || x >= m.width || y < 0 {
 		return nil // over help/status bar or out of bounds
+	}
+	if m.zoomed {
+		return m.FocusedPane()
 	}
 	return m.layout.paneAt(x, y, 0, 0, m.width, m.height-2)
 }

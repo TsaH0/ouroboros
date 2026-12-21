@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -34,7 +35,7 @@ func NewManager(store RuleStore) *Manager {
 	if ps, ok := store.(PresetStore); ok {
 		m.presetStore = ps
 	}
-	m.rebuild()
+	m.matcher.Store(&Matcher{})
 	return m
 }
 
@@ -53,35 +54,30 @@ func (m *Manager) Load(ctx context.Context) error {
 		m.presets = presets
 		m.mu.Unlock()
 	}
-	// Load rules: for the active preset if one is set, otherwise all rules.
-	if m.activePresetID != "" {
-		return m.loadPresetRules(ctx, m.activePresetID)
+	return m.loadRules(ctx, m.ActivePresetID())
+}
+
+// loadRules makes the stored rules of a preset ("" = all rules) the active
+// ones and rebuilds the matcher.
+func (m *Manager) loadRules(ctx context.Context, presetID string) error {
+	if m.store == nil || (presetID != "" && m.presetStore == nil) {
+		return nil
 	}
-	rules, err := m.store.LoadScopeRules(ctx)
+	var rules []Rule
+	var err error
+	if presetID == "" {
+		rules, err = m.store.LoadScopeRules(ctx)
+	} else {
+		rules, err = m.presetStore.LoadScopeRulesForPreset(ctx, presetID)
+	}
 	if err != nil {
 		return fmt.Errorf("load scope rules: %w", err)
 	}
 	m.mu.Lock()
+	m.activePresetID = presetID
 	m.rules = rules
 	m.mu.Unlock()
-	m.rebuild()
-	return nil
-}
-
-// loadPresetRules fetches rules for a specific preset and rebuilds the matcher.
-func (m *Manager) loadPresetRules(ctx context.Context, presetID string) error {
-	if m.presetStore == nil {
-		return nil
-	}
-	rules, err := m.presetStore.LoadScopeRulesForPreset(ctx, presetID)
-	if err != nil {
-		return fmt.Errorf("load rules for preset %s: %w", presetID, err)
-	}
-	m.mu.Lock()
-	m.rules = rules
-	m.mu.Unlock()
-	m.rebuild()
-	return nil
+	return m.rebuild()
 }
 
 // Rules returns a copy of the currently active rules.
@@ -175,36 +171,14 @@ func (m *Manager) DeletePreset(ctx context.Context, id string) error {
 		m.rules = nil
 	}
 	m.mu.Unlock()
-	m.rebuild()
-	return nil
+	return m.rebuild()
 }
 
 // ActivatePreset switches the active preset and reloads its rules for display.
 // This is a display-only change — flow DB records are NOT modified.
 // Pass an empty id to return to global (all-rules) mode.
 func (m *Manager) ActivatePreset(ctx context.Context, id string) error {
-	if id == "" {
-		// Global mode: load all rules.
-		if m.store != nil {
-			rules, err := m.store.LoadScopeRules(ctx)
-			if err != nil {
-				return fmt.Errorf("load global rules: %w", err)
-			}
-			m.mu.Lock()
-			m.activePresetID = ""
-			m.rules = rules
-			m.mu.Unlock()
-			m.rebuild()
-		}
-		return nil
-	}
-	if err := m.loadPresetRules(ctx, id); err != nil {
-		return err
-	}
-	m.mu.Lock()
-	m.activePresetID = id
-	m.mu.Unlock()
-	return nil
+	return m.loadRules(ctx, id)
 }
 
 // AddRule adds a rule to the currently active preset, persists it, and rebuilds.
@@ -229,8 +203,7 @@ func (m *Manager) AddRule(ctx context.Context, r Rule) (Rule, error) {
 	m.mu.Lock()
 	m.rules = append(m.rules, r)
 	m.mu.Unlock()
-	m.rebuild()
-	return r, nil
+	return r, m.rebuild()
 }
 
 // AddRuleInMemory adds a rule without persisting to the store.
@@ -249,8 +222,7 @@ func (m *Manager) AddRuleInMemory(r Rule) (Rule, error) {
 	r.PresetID = m.activePresetID
 	m.rules = append(m.rules, r)
 	m.mu.Unlock()
-	m.rebuild()
-	return r, nil
+	return r, m.rebuild()
 }
 
 // DeleteRule removes a rule by ID, persists the deletion, and rebuilds.
@@ -270,101 +242,67 @@ func (m *Manager) DeleteRule(ctx context.Context, id string) error {
 	}
 	m.rules = filtered
 	m.mu.Unlock()
-	m.rebuild()
-	return nil
+	return m.rebuild()
 }
 
-// SetEnabled toggles a rule's enabled state, persists, and rebuilds.
+// SetEnabled toggles a rule's enabled state, persists, and rebuilds. A rule
+// whose pattern is invalid cannot be enabled.
 func (m *Manager) SetEnabled(ctx context.Context, id string, enabled bool) error {
-	m.mu.Lock()
-	var found bool
-	for i := range m.rules {
-		if m.rules[i].ID == id {
-			m.rules[i].Enabled = enabled
-			m.rules[i].UpdatedAt = time.Now()
-			found = true
-			break
-		}
-	}
-	rules := make([]Rule, len(m.rules))
-	copy(rules, m.rules)
-	m.mu.Unlock()
-
-	if !found {
+	rules := m.Rules()
+	i := slices.IndexFunc(rules, func(r Rule) bool { return r.ID == id })
+	if i < 0 {
 		return fmt.Errorf("rule %s not found", id)
 	}
+	if enabled {
+		if err := validateRule(rules[i]); err != nil {
+			return err
+		}
+	}
+	rules[i].Enabled = enabled
+	rules[i].UpdatedAt = time.Now()
 
 	if m.store != nil {
-		for i := range rules {
-			if rules[i].ID == id {
-				if err := m.store.SaveScopeRule(ctx, &rules[i]); err != nil {
-					return fmt.Errorf("save rule: %w", err)
-				}
-				break
-			}
+		if err := m.store.SaveScopeRule(ctx, &rules[i]); err != nil {
+			return fmt.Errorf("save rule: %w", err)
 		}
 	}
 
 	m.mu.Lock()
 	m.rules = rules
 	m.mu.Unlock()
-	m.rebuild()
-	return nil
+	return m.rebuild()
 }
 
 // ReplaceRules replaces all scope rules in-memory (no store I/O).
-// Used by project load to swap the active ruleset.
-func (m *Manager) ReplaceRules(rules []Rule) {
-	m.mu.Lock()
-	m.rules = make([]Rule, len(rules))
-	copy(m.rules, rules)
-	m.mu.Unlock()
-	m.rebuild()
-}
-
-// RemoveHostRules deletes all literal host rules matching the given hostname.
-// Returns the number of rules removed.
-func (m *Manager) RemoveHostRules(ctx context.Context, host string) int {
-	var removed int
-	m.mu.Lock()
-	filtered := make([]Rule, 0, len(m.rules))
-	for _, r := range m.rules {
-		if r.Kind == RuleKindHost && r.MatchMode == MatchModeLiteral && r.Pattern == host {
-			removed++
-			if m.store != nil {
-				_ = m.store.DeleteScopeRule(ctx, r.ID)
-			}
-		} else {
-			filtered = append(filtered, r)
+// Used by project load to swap the active ruleset. If any rule is invalid
+// nothing changes.
+func (m *Manager) ReplaceRules(rules []Rule) error {
+	for _, r := range rules {
+		if err := validateRule(r); err != nil {
+			return fmt.Errorf("rule %q: %w", r.Pattern, err)
 		}
 	}
-	m.rules = filtered
+	m.mu.Lock()
+	m.rules = slices.Clone(rules)
 	m.mu.Unlock()
-	if removed > 0 {
-		m.rebuild()
-	}
-	return removed
+	return m.rebuild()
 }
 
-// RemoveHostRulesInMemory removes literal host rules without persisting the deletion.
-// Used for session-only scope toggles.
-func (m *Manager) RemoveHostRulesInMemory(host string) int {
-	var removed int
+// RemoveHostRulesInMemory removes literal host rules without persisting the
+// deletion and returns how many were removed. Used for session-only scope
+// toggles.
+func (m *Manager) RemoveHostRulesInMemory(host string) (int, error) {
 	m.mu.Lock()
-	filtered := make([]Rule, 0, len(m.rules))
-	for _, r := range m.rules {
-		if r.Kind == RuleKindHost && r.MatchMode == MatchModeLiteral && r.Pattern == host {
-			removed++
-		} else {
-			filtered = append(filtered, r)
-		}
-	}
-	m.rules = filtered
+	before := len(m.rules)
+	m.rules = slices.DeleteFunc(slices.Clone(m.rules), func(r Rule) bool {
+		return r.Kind == RuleKindHost && r.MatchMode == MatchModeLiteral && r.Pattern == host
+	})
+	removed := before - len(m.rules)
 	m.mu.Unlock()
-	if removed > 0 {
-		m.rebuild()
+	if removed == 0 {
+		return 0, nil
 	}
-	return removed
+	return removed, m.rebuild()
 }
 
 // Evaluate returns true if the URL is explicitly in scope.
@@ -391,21 +329,20 @@ func (m *Manager) HostStatus(host string) model.ScopeStatus {
 	return m.Status(u)
 }
 
-// rebuild atomically replaces the compiled matcher.
-func (m *Manager) rebuild() {
-	m.mu.Lock()
-	rules := make([]Rule, len(m.rules))
-	copy(rules, m.rules)
-	m.mu.Unlock()
-
-	matcher, err := NewMatcher(rules)
+// rebuild atomically replaces the compiled matcher. Mutations validate rules
+// first, so a failure means the store holds a broken rule. It might be an
+// exclusion, so scope fails closed: nothing is in scope until it is fixed.
+func (m *Manager) rebuild() error {
+	matcher, err := NewMatcher(m.Rules())
 	if err != nil {
-		return
+		m.matcher.Store(&Matcher{})
+		return fmt.Errorf("nothing is in scope until this rule is removed or disabled: %w", err)
 	}
 	m.matcher.Store(matcher)
+	return nil
 }
 
-// validateRule checks that a rule has valid fields.
+// validateRule checks that a rule has valid fields and a pattern that compiles.
 func validateRule(r Rule) error {
 	if r.Pattern == "" {
 		return fmt.Errorf("pattern is required")
@@ -425,5 +362,6 @@ func validateRule(r Rule) error {
 	default:
 		return fmt.Errorf("invalid action: %s", r.Action)
 	}
-	return nil
+	_, err := compilePattern(r.Kind, r.Pattern, r.MatchMode)
+	return err
 }

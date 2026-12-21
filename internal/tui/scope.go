@@ -2,8 +2,8 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"net"
 	"sort"
 	"strings"
 
@@ -27,7 +27,8 @@ import (
 type ScopeModel struct {
 	manager   *scope.Manager
 	store     store.Store
-	rules     []scope.Rule
+	rules     []scope.Rule // active rules
+	shown     []scope.Rule // rules listed in the table, row by row
 	presets   []scope.Preset
 	table     table.Model // rule table
 	presetTbl table.Model // preset table
@@ -253,36 +254,16 @@ func (m ScopeModel) Update(mgs tea.Msg) (ScopeModel, tea.Cmd) {
 			return m, textinput.Blink
 
 		case !m.presetFocus && key.Matches(v, m.keymap.delete):
-			row := m.table.SelectedRow()
-			if row != nil && len(row) >= 4 {
-				pattern := row[3]
-				for _, r := range m.rules {
-					if r.Pattern == pattern {
-						if err := m.manager.DeleteRule(context.Background(), r.ID); err != nil {
-							m.err = err.Error()
-						}
-						break
-					}
-				}
-				m.rules = m.manager.Rules()
-				m.refreshTable()
+			if r, ok := m.selectedRule(); ok {
+				m.finishChange(m.manager.DeleteRule(context.Background(), r.ID))
 			}
+			return m, nil
 
 		case !m.presetFocus && key.Matches(v, m.keymap.toggle):
-			row := m.table.SelectedRow()
-			if row != nil && len(row) >= 4 {
-				pattern := row[3]
-				for _, r := range m.rules {
-					if r.Pattern == pattern {
-						if err := m.manager.SetEnabled(context.Background(), r.ID, !r.Enabled); err != nil {
-							m.err = err.Error()
-						}
-						break
-					}
-				}
-				m.rules = m.manager.Rules()
-				m.refreshTable()
+			if r, ok := m.selectedRule(); ok {
+				m.finishChange(m.manager.SetEnabled(context.Background(), r.ID, !r.Enabled))
 			}
+			return m, nil
 
 		case !m.presetFocus && key.Matches(v, m.keymap.search):
 			m.searching = true
@@ -291,71 +272,12 @@ func (m ScopeModel) Update(mgs tea.Msg) (ScopeModel, tea.Cmd) {
 			return m, textinput.Blink
 
 		case !m.presetFocus && key.Matches(v, m.keymap.importOne):
-			if m.store == nil {
-				m.err = "persistent store is not configured"
-				return m, nil
-			}
-			flows, err := m.store.ListFlows(context.Background())
-			if err != nil {
-				m.err = err.Error()
-				return m, nil
-			}
-			if len(flows) == 0 || flows[len(flows)-1].Host == "" {
-				m.err = "no captured flow host available"
-				return m, nil
-			}
-			host := flows[len(flows)-1].Host
-			if h, _, err := net.SplitHostPort(host); err == nil {
-				host = h
-			}
-			_, err = m.manager.AddRuleInMemory(scope.Rule{
-				Kind:      scope.RuleKindHost,
-				Pattern:   host,
-				MatchMode: scope.MatchModeLiteral,
-			})
-			if err != nil {
-				m.err = err.Error()
-			}
-			m.rules = m.manager.Rules()
-			m.refreshTable()
+			m.finishChange(m.importHosts(1))
+			return m, nil
 
 		case !m.presetFocus && key.Matches(v, m.keymap.importAll):
-			if m.store == nil {
-				m.err = "persistent store is not configured"
-				return m, nil
-			}
-			flows, err := m.store.ListFlows(context.Background())
-			if err != nil {
-				m.err = err.Error()
-				return m, nil
-			}
-			seen := make(map[string]bool)
-			for _, f := range flows {
-				if f.Host == "" {
-					continue
-				}
-				host := f.Host
-				if h, _, err := net.SplitHostPort(host); err == nil {
-					host = h
-				}
-				if seen[host] {
-					continue
-				}
-				seen[host] = true
-				_, err := m.manager.AddRuleInMemory(scope.Rule{
-					Kind:      scope.RuleKindHost,
-					Pattern:   host,
-					MatchMode: scope.MatchModeLiteral,
-					Action:    scope.ActionInclude,
-					Enabled:   true,
-					Priority:  10,
-				})
-				if err != nil {
-					m.err = err.Error()
-				}
-			}
-			m.rules = m.manager.Rules()
-			m.refreshTable()
+			m.finishChange(m.importHosts(0))
+			return m, nil
 		}
 	}
 
@@ -369,9 +291,82 @@ func (m ScopeModel) Update(mgs tea.Msg) (ScopeModel, tea.Cmd) {
 	return m, cmd
 }
 
+// selectedRule returns the rule under the cursor.
+func (m *ScopeModel) selectedRule() (scope.Rule, bool) {
+	i := m.table.Cursor()
+	if i < 0 || i >= len(m.shown) {
+		return scope.Rule{}, false
+	}
+	return m.shown[i], true
+}
+
+// finishChange shows the outcome of a rule change and re-reads the rules.
+func (m *ScopeModel) finishChange(err error) {
+	m.err = ""
+	if err != nil {
+		m.err = err.Error()
+	}
+	m.reload()
+}
+
+// reload re-reads rules and presets from the manager.
+func (m *ScopeModel) reload() {
+	m.rules = m.manager.Rules()
+	m.presets = m.manager.ListPresets()
+	m.refreshTable()
+	m.refreshPresetTable()
+}
+
+// importHosts adds a session rule for each host in the captured history,
+// newest first, skipping hosts that already have one. limit 1 imports only
+// the most recent host; 0 imports all of them.
+func (m *ScopeModel) importHosts(limit int) error {
+	if m.store == nil {
+		return errors.New("no store to import from")
+	}
+	seen := map[string]bool{}
+	for _, r := range m.rules {
+		if r.Kind == scope.RuleKindHost && r.MatchMode == scope.MatchModeLiteral {
+			seen[r.Pattern] = true
+		}
+	}
+	found := false
+	q := store.FlowQuery{Limit: maxHistoryFlows}
+	for {
+		page, err := m.store.QueryFlows(context.Background(), q)
+		if err != nil {
+			return err
+		}
+		for _, f := range page.Flows {
+			host := hostOnly(f.Host)
+			if host == "" {
+				continue
+			}
+			found = true
+			if !seen[host] {
+				seen[host] = true
+				if _, err := m.manager.AddRuleInMemory(literalHostRule(host, scope.ActionInclude, 10)); err != nil {
+					return err
+				}
+			}
+			if limit == 1 {
+				return nil
+			}
+		}
+		if page.Next == "" {
+			break
+		}
+		q.Cursor = page.Next
+	}
+	if !found {
+		return errors.New("no captured flow host available")
+	}
+	return nil
+}
+
 func (m *ScopeModel) activateSelectedPreset() (ScopeModel, tea.Cmd) {
 	row := m.presetTbl.SelectedRow()
-	if row == nil || len(row) < 2 {
+	if len(row) < 2 {
 		return *m, nil
 	}
 	presetName := row[1]
@@ -403,7 +398,7 @@ func (m *ScopeModel) activateSelectedPreset() (ScopeModel, tea.Cmd) {
 
 func (m *ScopeModel) deleteSelectedPreset() (ScopeModel, tea.Cmd) {
 	row := m.presetTbl.SelectedRow()
-	if row == nil || len(row) < 2 {
+	if len(row) < 2 {
 		return *m, nil
 	}
 	presetName := row[1]
@@ -420,10 +415,7 @@ func (m *ScopeModel) deleteSelectedPreset() (ScopeModel, tea.Cmd) {
 			break
 		}
 	}
-	m.presets = m.manager.ListPresets()
-	m.rules = m.manager.Rules()
-	m.refreshPresetTable()
-	m.refreshTable()
+	m.reload()
 	return *m, nil
 }
 
@@ -583,7 +575,7 @@ func (m *ScopeModel) countGlobalRules() int {
 
 func (m *ScopeModel) refreshTable() {
 	rules := m.rules
-	if m.searching && m.search.Value() != "" {
+	if m.search.Value() != "" {
 		q := strings.ToLower(m.search.Value())
 		var filtered []scope.Rule
 		for _, r := range rules {
@@ -603,6 +595,7 @@ func (m *ScopeModel) refreshTable() {
 		return rules[i].CreatedAt.Before(rules[j].CreatedAt)
 	})
 
+	m.shown = rules
 	var rows []table.Row
 	for _, r := range rules {
 		enabled := "✓"

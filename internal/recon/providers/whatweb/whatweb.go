@@ -32,12 +32,12 @@ func (p *Provider) Run(ctx context.Context, target string) ([]recon.ReconFinding
 		return nil, fmt.Errorf("whatweb: %w", err)
 	}
 
-	return parseWhatWebOutput(string(out), target), nil
+	return parseWhatWebOutput(string(out)), nil
 }
 
 // parseWhatWebOutput parses whatweb single-site output.
 // Example: "http://example.com [200 OK] Apache[2.4.41], PHP[7.4], Country[RESERVED][ZZ]"
-func parseWhatWebOutput(output, target string) []recon.ReconFinding {
+func parseWhatWebOutput(output string) []recon.ReconFinding {
 	line := strings.TrimSpace(output)
 	if line == "" {
 		return nil
@@ -68,7 +68,6 @@ func parseWhatWebOutput(output, target string) []recon.ReconFinding {
 			continue
 		}
 		name, version := parseTechPart(part)
-		_ = target // target is the full URL, we want host
 		findings = append(findings, recon.ReconFinding{
 			Type:       "technology",
 			Source:     recon.SourceWhatWeb,

@@ -57,3 +57,14 @@ func TestProviderReportsCommandFailure(t *testing.T) {
 		t.Fatalf("error = %v", err)
 	}
 }
+
+// Technology names come from the scanned server's own headers, so a hostile
+// target must not be able to smuggle options such as --update into the command.
+func TestOptionLikeTechnologyNamesAreSkipped(t *testing.T) {
+	runner := &fakeRunner{output: []byte(`{}`)}
+	provider := &Provider{Runner: runner}
+	provider.Prepare(&recon.ReconSummary{Technologies: []recon.Technology{{Name: "--update"}, {Name: " -m", Version: "1"}}})
+	if _, err := provider.Run(context.Background(), "example.com"); err == nil || runner.name != "" {
+		t.Fatalf("err = %v, ran %q %v; want nothing executed", err, runner.name, runner.args)
+	}
+}

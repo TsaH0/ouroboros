@@ -9,7 +9,24 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"time"
 )
+
+// readHeaderTimeout stops idle half-open requests from holding connections.
+const readHeaderTimeout = 30 * time.Second
+
+// exposureWarning returns a warning when addr accepts connections from other
+// machines, or "" when only local clients can connect.
+func exposureWarning(addr string) string {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil || host == "localhost" {
+		return ""
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return ""
+	}
+	return fmt.Sprintf("warning: the proxy on %s accepts connections from other machines", addr)
+}
 
 // startProxy binds addr and serves h in the background. Binding happens
 // synchronously so the caller can report a busy port before starting the TUI.
@@ -25,7 +42,7 @@ func startProxy(addr string, h http.Handler, errLog *log.Logger, wrap ...listene
 			ln = w(ln)
 		}
 	}
-	srv := &http.Server{Addr: ln.Addr().String(), Handler: h, ErrorLog: errLog}
+	srv := &http.Server{Addr: ln.Addr().String(), Handler: h, ErrorLog: errLog, ReadHeaderTimeout: readHeaderTimeout}
 	go func() {
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errLog.Printf("proxy stopped: %v", err)

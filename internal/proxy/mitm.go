@@ -70,9 +70,7 @@ func (p *Proxy) serveMITM(ctx context.Context, conn net.Conn, host, clientAddr s
 	cancel()
 	if err != nil {
 		if connectFlow != nil {
-			connectFlow.Error = describeHandshakeError(host, err, p.ca != nil)
-			connectFlow.State = model.FlowFailed
-			p.finalizeFlow(connectFlow, nil)
+			p.failFlow(connectFlow, describeHandshakeError(host, err, p.ca != nil))
 		}
 		return
 	}

@@ -39,9 +39,7 @@ func (s *MemoryStore) ListRecentFlows(_ context.Context, limit int) ([]*model.Fl
 	start := max(0, len(s.flows)-limit)
 	out := make([]*model.Flow, 0, len(s.flows)-start)
 	for _, f := range s.flows[start:] {
-		sum := model.Summarize(f)
-		p := partialFromSummary(sum)
-		out = append(out, p)
+		out = append(out, model.Summarize(f).PartialFlow())
 	}
 	return out, nil
 }

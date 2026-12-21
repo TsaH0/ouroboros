@@ -16,6 +16,7 @@ import (
 	"github.com/TsaH0/ouroboros/internal/model"
 	"github.com/TsaH0/ouroboros/internal/msg"
 	"github.com/TsaH0/ouroboros/internal/proxy"
+	"github.com/TsaH0/ouroboros/internal/recon"
 	"github.com/TsaH0/ouroboros/internal/repeater"
 	"github.com/TsaH0/ouroboros/internal/store"
 )
@@ -120,5 +121,40 @@ func TestRepeaterSendsAreRecordedAndSettingsReload(t *testing.T) {
 	}
 	if e2.Logger.Len() != 1 || len(e2.Sitemap.Flatten(nil, "")) != 1 {
 		t.Fatal("views not seeded from the store")
+	}
+}
+
+// Recon results used to live only in the UI, so list_recon in the MCP server
+// was always empty and the site map lost discovered URLs on restart.
+func TestReconRunsArePersistedOncePerRun(t *testing.T) {
+	st, err := store.NewSQLiteStore(filepath.Join(t.TempDir(), "o.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	e, err := New(context.Background(), st, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := &recon.ReconSummary{Target: "acme.test", CreatedAt: time.Now(),
+		Endpoints: []recon.Endpoint{{URL: "https://acme.test/found", Host: "acme.test", Path: "/found"}}}
+	// The second call is a cache hit: the same run returned again.
+	for range 2 {
+		if err := e.RecordRecon(context.Background(), run); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if runs, err := st.ListRecon(context.Background()); err != nil || len(runs) != 1 {
+		t.Fatalf("stored runs = %d, %v; want 1", len(runs), err)
+	}
+	e.Close()
+
+	e2, err := New(context.Background(), st, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e2.Close()
+	if len(e2.Sitemap.Flatten(nil, "")) == 0 {
+		t.Fatal("discovered URLs missing from the site map after a restart")
 	}
 }
