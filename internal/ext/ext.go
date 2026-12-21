@@ -345,7 +345,7 @@ func messageDict(m *model.Message, isReq bool) starlark.Value {
 		_ = d.SetKey(starlark.String("status"), starlark.MakeInt(m.StatusCode))
 	}
 	_ = d.SetKey(starlark.String("headers"), headersValue(http.Header(m.Headers)))
-	_ = d.SetKey(starlark.String("body"), starlark.String(latin1(m.Body)))
+	_ = d.SetKey(starlark.String("body"), starlark.String(latin1(m.DecodedBody())))
 	return d
 }
 

@@ -247,3 +247,12 @@ func TestZoomRendersOnlyTheFocusedPane(t *testing.T) {
 		t.Fatal("unzoom should restore the split size")
 	}
 }
+
+// A tab is one character but several columns on the screen, which pushed the
+// border and the next pane to the right.
+func TestPaneExpandsTabs(t *testing.T) {
+	p := &Pane{ID: "a", View: &testView{id: "a", data: "x\ty"}, Width: 20, Height: 4}
+	if strings.Contains(p.Render(), "\t") {
+		t.Error("the pane contains a tab character")
+	}
+}

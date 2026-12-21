@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -364,7 +365,7 @@ func (v *issuesView) View() string {
 		case model.FindingFalsePositive:
 			status = stMuted.Render(" ✗false-positive")
 		}
-		lines[i] = fmt.Sprintf("%-8s %s  %s%s", severityStyle(f.Severity), sanitizeForTUI(f.Title), stMuted.Render(sanitizeForTUI(f.Host)), status)
+		lines[i] = fmt.Sprintf("%s %s  %s%s", padRight(severityStyle(f.Severity), 8), sanitizeForTUI(f.Title), stMuted.Render(sanitizeForTUI(f.Host)), status)
 	}
 	listH := max(3, (v.height-2)/2)
 	return head + "\n" + renderRows(lines, v.cursor, listH, v.width) + "\n" + strings.Repeat("─", max(1, v.width)) + "\n" + v.detail(v.height-listH-3)
@@ -403,9 +404,9 @@ type loggerView struct {
 	eng     *engine.Engine
 	entries []model.FlowSummary
 	total   uint64
+	gen     uint64
 	cursor  int
 	filter  filterInput
-	q       *query.Query
 	qErr    error
 }
 
@@ -425,22 +426,62 @@ func (v *loggerView) reload() {
 	if v.eng == nil {
 		return
 	}
-	v.q, v.qErr = nil, nil
+	var q *query.Query
+	v.qErr = nil
 	if s := strings.TrimSpace(v.filter.in.Value()); s != "" {
-		v.q, v.qErr = query.Parse(s)
+		q, v.qErr = query.Parse(s)
 	}
 	if v.qErr != nil {
 		return
 	}
-	v.total = v.eng.Logger.Total()
-	v.entries = v.eng.Logger.Entries(v.q)
+	selected := ""
+	if v.cursor > 0 && v.cursor < len(v.entries) {
+		selected = v.entries[v.cursor].ID
+	}
+	v.gen, v.total = v.eng.Logger.Generation(), v.eng.Logger.Total()
+	v.entries = v.eng.Logger.Entries(q)
+	slices.Reverse(v.entries)
+	// The log holds no bodies, so full-text terms are looked up in the store
+	// once the query is complete.
+	if q.HasText() && !v.filter.editing && len(v.entries) > 0 {
+		matches, err := v.textMatches(q, v.entries[len(v.entries)-1].ID)
+		if err != nil {
+			v.qErr = err
+			return
+		}
+		v.entries = slices.DeleteFunc(v.entries, func(s model.FlowSummary) bool { return !matches[s.ID] })
+	}
+	// New entries appear on top; stay on the selected one. A cursor on the
+	// first line follows the newest.
+	if i := slices.IndexFunc(v.entries, func(s model.FlowSummary) bool { return s.ID == selected }); selected != "" && i >= 0 {
+		v.cursor = i
+	}
 	v.cursor = clampCursor(v.cursor, len(v.entries))
+}
+
+// textMatches returns the stored flows matching q, back to the oldest ID.
+func (v *loggerView) textMatches(q *query.Query, oldest string) (map[string]bool, error) {
+	ids := map[string]bool{}
+	fq := store.FlowQuery{Filter: q, Limit: maxHistoryFlows}
+	for {
+		page, err := v.eng.Store.QueryFlows(bg(), fq)
+		if err != nil {
+			return nil, err
+		}
+		for _, f := range page.Flows {
+			ids[f.ID] = true
+		}
+		if page.Next == "" || page.Next < oldest {
+			return ids, nil
+		}
+		fq.Cursor = page.Next
+	}
 }
 
 func (v *loggerView) Update(m tea.Msg) (workspace.View, tea.Cmd) {
 	switch e := m.(type) {
 	case toolTickMsg:
-		if v.eng != nil && v.eng.Logger.Total() != v.total {
+		if v.eng != nil && v.eng.Logger.Generation() != v.gen {
 			v.reload()
 		}
 	case tea.PasteMsg:
@@ -484,7 +525,7 @@ func (v *loggerView) View() string {
 		head += "  " + v.filter.in.View()
 	}
 	if v.qErr != nil {
-		head += "\n" + stErr.Render("query: "+v.qErr.Error())
+		head += "\n" + stErr.Render("query: "+sanitizeForTUI(v.qErr.Error()))
 	}
 	lines := make([]string, len(v.entries))
 	for i, s := range v.entries {
@@ -493,7 +534,7 @@ func (v *loggerView) View() string {
 			status = strconv.Itoa(s.Status)
 		}
 		lines[i] = fmt.Sprintf("%s  %-9s %-7s %-4s %-28s %s  %s",
-			s.StartTime.Format("15:04:05"), string(s.Source), s.Method, status,
+			s.StartTime.Local().Format("15:04:05"), string(s.Source), sanitizeForTUI(s.Method), status,
 			truncate(sanitizeForTUI(s.Host), 28), sanitizeForTUI(s.Path), stMuted.Render(formatByteSize(s.RespLen)))
 	}
 	return head + "\n" + renderRows(lines, v.cursor, max(3, v.height-3), v.width)

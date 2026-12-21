@@ -35,10 +35,19 @@ func (p *Provider) Run(ctx context.Context, target string) ([]recon.ReconFinding
 	return parseWhatWebOutput(string(out)), nil
 }
 
-// parseWhatWebOutput parses whatweb single-site output.
-// Example: "http://example.com [200 OK] Apache[2.4.41], PHP[7.4], Country[RESERVED][ZZ]"
+// parseWhatWebOutput parses whatweb output, one line per page visited.
 func parseWhatWebOutput(output string) []recon.ReconFinding {
-	line := strings.TrimSpace(output)
+	var findings []recon.ReconFinding
+	for _, line := range strings.Split(output, "\n") {
+		findings = append(findings, parseWhatWebLine(line)...)
+	}
+	return findings
+}
+
+// parseWhatWebLine parses the report on one page.
+// Example: "http://example.com [200 OK] Apache[2.4.41], PHP[7.4], Country[RESERVED][ZZ]"
+func parseWhatWebLine(line string) []recon.ReconFinding {
+	line = strings.TrimSpace(line)
 	if line == "" {
 		return nil
 	}

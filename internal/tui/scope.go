@@ -5,12 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"charm.land/bubbles/v2/key"
 	"charm.land/bubbles/v2/table"
 	"charm.land/bubbles/v2/textinput"
-	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
@@ -41,7 +41,6 @@ type ScopeModel struct {
 	// Preset creation state.
 	addingPreset bool
 	presetInput  textinput.Model
-	viewport     viewport.Model
 	width        int
 	height       int
 	err          string
@@ -77,9 +76,6 @@ func NewScopeModel(mgr *scope.Manager, st store.Store, width, height int) ScopeM
 		table.WithColumns(ruleCols),
 		table.WithFocused(true),
 	)
-	rt.SetWidth(width - 2)
-	ruleH := max(3, height-12) // leave room for preset panel
-	rt.SetHeight(ruleH)
 
 	// Preset table columns.
 	presetCols := []table.Column{
@@ -91,7 +87,6 @@ func NewScopeModel(mgr *scope.Manager, st store.Store, width, height int) ScopeM
 		table.WithColumns(presetCols),
 		table.WithFocused(false),
 	)
-	pt.SetWidth(width - 2)
 	pt.SetHeight(5) // show up to 5 presets at a time
 
 	ti := textinput.New()
@@ -106,8 +101,6 @@ func NewScopeModel(mgr *scope.Manager, st store.Store, width, height int) ScopeM
 	pi.Placeholder = "preset name (e.g. BugBounty-App1)"
 	pi.CharLimit = 64
 
-	vp := viewport.New(viewport.WithWidth(max(20, width-2)), viewport.WithHeight(max(3, height-12)))
-
 	rules := mgr.Rules()
 	presets := mgr.ListPresets()
 
@@ -121,14 +114,13 @@ func NewScopeModel(mgr *scope.Manager, st store.Store, width, height int) ScopeM
 		input:       ti,
 		search:      s,
 		presetInput: pi,
-		viewport:    vp,
 		width:       width,
 		height:      height,
 		keymap: scopeKeyMap{
 			back:           key.NewBinding(key.WithKeys("q", "esc")),
 			add:            key.NewBinding(key.WithKeys("a")),
 			delete:         key.NewBinding(key.WithKeys("d", "x")),
-			toggle:         key.NewBinding(key.WithKeys("space", " ", "e")),
+			toggle:         key.NewBinding(key.WithKeys("space", "e")),
 			search:         key.NewBinding(key.WithKeys("/")),
 			importOne:      key.NewBinding(key.WithKeys("i")),
 			importAll:      key.NewBinding(key.WithKeys("I")),
@@ -137,6 +129,7 @@ func NewScopeModel(mgr *scope.Manager, st store.Store, width, height int) ScopeM
 			activatePreset: key.NewBinding(key.WithKeys("enter")),
 		},
 	}
+	sm.resize(width, height)
 	sm.refreshPresetTable()
 	sm.refreshTable()
 	return sm
@@ -168,13 +161,7 @@ func (m ScopeModel) Update(mgs tea.Msg) (ScopeModel, tea.Cmd) {
 		}
 		return m, nil
 	case tea.WindowSizeMsg:
-		m.width = v.Width
-		m.height = v.Height
-		m.table.SetWidth(v.Width - 2)
-		m.table.SetHeight(max(3, v.Height-12))
-		m.presetTbl.SetWidth(v.Width - 2)
-		m.viewport.SetWidth(max(20, v.Width-2))
-		m.viewport.SetHeight(max(3, v.Height-12))
+		m.resize(v.Width, v.Height)
 		return m, nil
 
 	case tea.KeyPressMsg:
@@ -255,13 +242,13 @@ func (m ScopeModel) Update(mgs tea.Msg) (ScopeModel, tea.Cmd) {
 
 		case !m.presetFocus && key.Matches(v, m.keymap.delete):
 			if r, ok := m.selectedRule(); ok {
-				m.finishChange(m.manager.DeleteRule(context.Background(), r.ID))
+				return m, m.finishChange(m.manager.DeleteRule(context.Background(), r.ID))
 			}
 			return m, nil
 
 		case !m.presetFocus && key.Matches(v, m.keymap.toggle):
 			if r, ok := m.selectedRule(); ok {
-				m.finishChange(m.manager.SetEnabled(context.Background(), r.ID, !r.Enabled))
+				return m, m.finishChange(m.manager.SetEnabled(context.Background(), r.ID, !r.Enabled))
 			}
 			return m, nil
 
@@ -272,12 +259,10 @@ func (m ScopeModel) Update(mgs tea.Msg) (ScopeModel, tea.Cmd) {
 			return m, textinput.Blink
 
 		case !m.presetFocus && key.Matches(v, m.keymap.importOne):
-			m.finishChange(m.importHosts(1))
-			return m, nil
+			return m, m.finishChange(m.importHosts(1))
 
 		case !m.presetFocus && key.Matches(v, m.keymap.importAll):
-			m.finishChange(m.importHosts(0))
-			return m, nil
+			return m, m.finishChange(m.importHosts(0))
 		}
 	}
 
@@ -291,6 +276,18 @@ func (m ScopeModel) Update(mgs tea.Msg) (ScopeModel, tea.Cmd) {
 	return m, cmd
 }
 
+// scopeChrome is the number of lines around the rule table: titles, the
+// preset table, help and an error.
+const scopeChrome = 12
+
+func (m *ScopeModel) resize(w, h int) {
+	m.width, m.height = w, h
+	m.table.SetWidth(max(20, w-2))
+	m.table.SetHeight(max(3, h-scopeChrome))
+	m.table.UpdateViewport()
+	m.presetTbl.SetWidth(max(20, w-2))
+}
+
 // selectedRule returns the rule under the cursor.
 func (m *ScopeModel) selectedRule() (scope.Rule, bool) {
 	i := m.table.Cursor()
@@ -300,13 +297,16 @@ func (m *ScopeModel) selectedRule() (scope.Rule, bool) {
 	return m.shown[i], true
 }
 
-// finishChange shows the outcome of a rule change and re-reads the rules.
-func (m *ScopeModel) finishChange(err error) {
+// finishChange shows the outcome of a change, re-reads the rules and tells
+// the other views, which show scope badges.
+func (m *ScopeModel) finishChange(err error) tea.Cmd {
 	m.err = ""
 	if err != nil {
 		m.err = err.Error()
 	}
 	m.reload()
+	changed := msg.ScopePresetChangedMsg{PresetID: m.manager.ActivePresetID(), PresetName: m.manager.ActivePresetName()}
+	return func() tea.Msg { return changed }
 }
 
 // reload re-reads rules and presets from the manager.
@@ -364,59 +364,30 @@ func (m *ScopeModel) importHosts(limit int) error {
 	return nil
 }
 
+// selectedPreset returns the preset under the cursor; ok is false on the first
+// row, the global scope.
+func (m *ScopeModel) selectedPreset() (p scope.Preset, ok bool) {
+	i := m.presetTbl.Cursor() - 1
+	if i < 0 || i >= len(m.presets) {
+		return scope.Preset{}, false
+	}
+	return m.presets[i], true
+}
+
 func (m *ScopeModel) activateSelectedPreset() (ScopeModel, tea.Cmd) {
-	row := m.presetTbl.SelectedRow()
-	if len(row) < 2 {
-		return *m, nil
-	}
-	presetName := row[1]
-	// Find by name in cached presets.
-	var id, name string
-	if presetName == "Global" {
-		id = ""
-		name = "Global"
-	} else {
-		for _, p := range m.presets {
-			if p.Name == presetName {
-				id = p.ID
-				name = p.Name
-				break
-			}
-		}
-	}
-	if err := m.manager.ActivatePreset(context.Background(), id); err != nil {
-		m.err = err.Error()
-		return *m, nil
-	}
-	m.rules = m.manager.Rules()
-	m.refreshTable()
-	m.refreshPresetTable()
-	return *m, func() tea.Msg {
-		return msg.ScopePresetChangedMsg{PresetID: id, PresetName: name}
-	}
+	p, _ := m.selectedPreset() // the global scope has an empty ID
+	cmd := m.finishChange(m.manager.ActivatePreset(context.Background(), p.ID))
+	return *m, cmd
 }
 
 func (m *ScopeModel) deleteSelectedPreset() (ScopeModel, tea.Cmd) {
-	row := m.presetTbl.SelectedRow()
-	if len(row) < 2 {
-		return *m, nil
-	}
-	presetName := row[1]
-	if presetName == "Global" {
+	p, ok := m.selectedPreset()
+	if !ok {
 		m.err = "cannot delete the Global scope"
 		return *m, nil
 	}
-	for _, p := range m.presets {
-		if p.Name == presetName {
-			if err := m.manager.DeletePreset(context.Background(), p.ID); err != nil {
-				m.err = err.Error()
-				return *m, nil
-			}
-			break
-		}
-	}
-	m.reload()
-	return *m, nil
+	cmd := m.finishChange(m.manager.DeletePreset(context.Background(), p.ID))
+	return *m, cmd
 }
 
 func (m *ScopeModel) updatePresetAdd(v tea.KeyPressMsg) (ScopeModel, tea.Cmd) {
@@ -514,20 +485,17 @@ func (m *ScopeModel) updateAddFlow(v tea.KeyPressMsg) (ScopeModel, tea.Cmd) {
 			return *m, textinput.Blink
 
 		case 3: // priority
-			prio := 10
-			fmt.Sscanf(m.input.Value(), "%d", &prio)
-			m.addRule.Priority = prio
-
-			_, err := m.manager.AddRule(context.Background(), m.addRule)
+			prio, err := strconv.Atoi(strings.TrimSpace(m.input.Value()))
 			if err != nil {
-				m.err = err.Error()
-			} else {
-				m.err = ""
-				m.rules = m.manager.Rules()
-				m.refreshTable()
+				m.err = "the priority must be a whole number"
+				return *m, nil
 			}
+			m.addRule.Priority = prio
 			m.adding = false
 			m.input.Blur()
+			_, err = m.manager.AddRule(context.Background(), m.addRule)
+			cmd := m.finishChange(err)
+			return *m, cmd
 		}
 	}
 
@@ -550,7 +518,10 @@ func (m *ScopeModel) refreshPresetTable() {
 		if p.ID == activeID {
 			activeMark = "●"
 		}
-		// Count rules for this preset from manager's current rules.
+		if activeID != "" && p.ID != activeID { // its rules are not loaded
+			rows = append(rows, table.Row{activeMark, p.Name, "-"})
+			continue
+		}
 		count := 0
 		for _, r := range m.rules {
 			if r.PresetID == p.ID {
@@ -659,11 +630,15 @@ func (m ScopeModel) View() tea.View {
 	} else {
 		// Normal view: preset panel on top, rules below.
 		presetPanelLabel := "  SCOPE PRESETS"
-		rulePanelLabel := "  RULES"
+		filter := ""
+		if q := m.search.Value(); q != "" {
+			filter = fmt.Sprintf(" matching %q (/ to change)", q)
+		}
+		rulePanelLabel := "  RULES" + filter
 		if m.presetFocus {
 			presetPanelLabel = lipgloss.NewStyle().Foreground(lipgloss.Color("39")).Bold(true).Render("▶ SCOPE PRESETS")
 		} else {
-			rulePanelLabel = lipgloss.NewStyle().Foreground(lipgloss.Color("39")).Bold(true).Render("▶ RULES")
+			rulePanelLabel = lipgloss.NewStyle().Foreground(lipgloss.Color("39")).Bold(true).Render("▶ RULES" + filter)
 		}
 		body = lipgloss.JoinVertical(lipgloss.Left,
 			presetPanelLabel,

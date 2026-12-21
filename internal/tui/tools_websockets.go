@@ -198,7 +198,7 @@ func (v *websocketsView) row(f *model.WSMessage) string {
 	if v.connID == "" {
 		host = padRight(truncate(sanitizeForTUI(f.Host), 24), 24) + " "
 	}
-	return fmt.Sprintf("%s %s %-6s %6s  %s%s", f.Time.Format("15:04:05.000"), arrow, f.OpcodeName(), formatByteSize(len(f.Payload)), host, preview)
+	return fmt.Sprintf("%s %s %-6s %6s  %s%s", f.Time.Local().Format("15:04:05.000"), arrow, f.OpcodeName(), formatByteSize(len(f.Payload)), host, preview)
 }
 
 func (v *websocketsView) detail(height int) string {

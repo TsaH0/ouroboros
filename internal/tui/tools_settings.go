@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"net/url"
 	"regexp"
 	"strings"
 
@@ -26,7 +27,6 @@ type settingsView struct {
 	// editing: what the input edits ("rule", "passthrough", "upstream").
 	editing string
 	err     string
-	respOn  bool
 }
 
 var settingsTabs = []string{"Match & Replace", "Options", "Extensions"}
@@ -51,18 +51,20 @@ func (v *settingsView) HelpText() string {
 }
 func (v *settingsView) IsEditing() bool { return v.editing != "" }
 
-const ruleFormHelp = "part | match | replace | regex(y/n) | comment   parts: req-header req-body req-url resp-header resp-body"
+const ruleFormHelp = "part | match | replace | regex(y/n) | comment   (\\| is a literal |)   parts: req-header req-body req-url resp-header resp-body"
 
 var partAliases = map[string]matchreplace.Part{
 	"req-header": matchreplace.RequestHeader, "req-body": matchreplace.RequestBody, "req-url": matchreplace.RequestURL,
 	"resp-header": matchreplace.ResponseHeader, "resp-body": matchreplace.ResponseBody,
 }
 
-// parseRuleForm parses "part | match | replace | y | comment".
+// parseRuleForm parses "part | match | replace | y | comment", where \| is a
+// literal "|".
 func parseRuleForm(s string) (matchreplace.Rule, error) {
-	f := strings.Split(s, "|")
+	const pipe = "\x00" // stands in for an escaped "|", which a regex may need
+	f := strings.Split(strings.ReplaceAll(s, `\|`, pipe), "|")
 	for i := range f {
-		f[i] = strings.TrimSpace(f[i])
+		f[i] = strings.ReplaceAll(strings.TrimSpace(f[i]), pipe, "|")
 	}
 	if len(f) < 3 {
 		return matchreplace.Rule{}, fmt.Errorf("need at least: part | match | replace")
@@ -99,14 +101,15 @@ func (v *settingsView) options() []optionRow {
 		}
 		return stMuted.Render("off")
 	}
+	respSvc, _ := v.eng.Proxy.ResponseInterceptService().(*intercept.ResponseMatcher)
+	respOn := respSvc.Active()
 	return []optionRow{
 		{"HTTP/2 to clients (ALPN h2)", onOff(o.EnableHTTP2), func(v *settingsView) tea.Cmd {
 			o.EnableHTTP2 = !o.EnableHTTP2
 			return v.saveProxy(o)
 		}},
-		{"Intercept responses", onOff(v.respOn), func(v *settingsView) tea.Cmd {
-			v.respOn = !v.respOn
-			if v.respOn {
+		{"Intercept responses", onOff(respOn), func(v *settingsView) tea.Cmd {
+			if !respOn {
 				v.eng.Proxy.SetResponseInterceptService(intercept.NewResponseMatcher([]intercept.ResponseRule{{Allow: true, Host: regexp.MustCompile(".*")}}))
 				return toast("● Response intercept ON — responses pause in 4 Intercept")
 			}
@@ -124,7 +127,7 @@ func (v *settingsView) options() []optionRow {
 		{"TLS pass-through hosts", strings.Join(o.PassThrough, ", "), func(v *settingsView) tea.Cmd {
 			return v.edit("passthrough", strings.Join(o.PassThrough, ", "), "*.apple.com, pinned.example.com")
 		}},
-		{"Upstream proxy", o.UpstreamProxy, func(v *settingsView) tea.Cmd {
+		{"Upstream proxy", redactURL(o.UpstreamProxy), func(v *settingsView) tea.Cmd {
 			return v.edit("upstream", o.UpstreamProxy, "socks5://127.0.0.1:9050 or http://user:pass@host:3128")
 		}},
 	}
@@ -152,8 +155,18 @@ func (v *settingsView) saveProxy(o proxy.Options) tea.Cmd {
 func (v *settingsView) saveAudit(o engine.AuditOptions) tea.Cmd {
 	if err := v.eng.SetAuditOptions(bg(), o); err != nil {
 		v.err = err.Error()
+		return nil
 	}
+	v.err = ""
 	return nil
+}
+
+// redactURL hides the password in a proxy URL.
+func redactURL(s string) string {
+	if u, err := url.Parse(s); err == nil {
+		return u.Redacted()
+	}
+	return s
 }
 
 func (v *settingsView) rowCount() int {
@@ -310,7 +323,7 @@ func (v *settingsView) View() string {
 			if r.Regex {
 				kind = "re"
 			}
-			lines[i] = fmt.Sprintf("%s %-15s %-3s %q → %q  %s", box, r.Part, kind, r.Match, r.Replace, stMuted.Render(r.Comment))
+			lines[i] = fmt.Sprintf("%s %-15s %-3s %q → %q  %s", box, r.Part, kind, r.Match, r.Replace, stMuted.Render(sanitizeForTUI(r.Comment)))
 		}
 		body = stMuted.Render("Rules rewrite traffic in the proxy (header rules use \"Name: value\" lines; empty match adds a header).") + "\n"
 		if len(lines) == 0 {

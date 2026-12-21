@@ -1,7 +1,9 @@
 package tui
 
 import (
+	"bytes"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -30,6 +32,7 @@ type repTab struct {
 	hist    []repHist
 	histIdx int // index shown; len(hist)-1 after a send
 	pending *repeater.Edits
+	draft   *repeater.Edits // unsent request, kept while looking at the history
 }
 
 // repeaterTabsView is workspace 3: several Repeater tabs, each with its own
@@ -108,13 +111,24 @@ func (v *repeaterTabsView) LoadRequest(r *model.Message) {
 	}
 }
 
+// showHist shows send i of the tab. One past the last is the unsent request
+// that was being edited before stepping back.
 func (v *repeaterTabsView) showHist(t *repTab, i int) {
+	truncated := t.m.flow.HasTag(model.TagRequestTruncated)
+	if i == len(t.hist) && t.draft != nil {
+		t.m.load(messageFromEdits(*t.draft), truncated)
+		t.draft = nil
+		return
+	}
 	if i < 0 || i >= len(t.hist) {
 		return
 	}
+	if e := t.m.currentEdits(); t.draft == nil && !sameRequest(e, t.hist[t.histIdx].edits) {
+		t.draft = &e
+	}
 	t.histIdx = i
 	h := t.hist[i]
-	t.m.load(messageFromEdits(h.edits), t.m.flow.HasTag(model.TagRequestTruncated))
+	t.m.load(messageFromEdits(h.edits), truncated)
 	t.m.respDuration, t.m.timing = h.dur, h.timing
 	t.m.setResponse(h.resp, h.err, h.flow.HasTag(model.TagResponseTruncated))
 }
@@ -136,6 +150,7 @@ func (v *repeaterTabsView) Update(msg tea.Msg) (workspace.View, tea.Cmd) {
 			}
 			t.hist = append(t.hist, h)
 			t.histIdx = len(t.hist) - 1
+			t.draft = nil
 		}
 		return v, nil
 	case repeaterScopeBlockMsg:
@@ -164,9 +179,7 @@ func (v *repeaterTabsView) Update(msg tea.Msg) (workspace.View, tea.Cmd) {
 		case "t":
 			// Duplicate the tab with its request as currently edited.
 			v.AddTab(t.m.flow)
-			if t.m.flow != nil {
-				v.tab().m.load(messageFromEdits(t.m.currentEdits()), t.m.flow.HasTag(model.TagRequestTruncated))
-			}
+			v.tab().m.load(messageFromEdits(t.m.currentEdits()), t.m.flow.HasTag(model.TagRequestTruncated))
 			return v, nil
 		case "X":
 			v.closeTab()
@@ -202,6 +215,11 @@ func (v *repeaterTabsView) Update(msg tea.Msg) (workspace.View, tea.Cmd) {
 		t.pending = &e
 	}
 	return v, stampRepeaterOrigin(cmd, t.id)
+}
+
+func sameRequest(a, b repeater.Edits) bool {
+	return a.Method == b.Method && a.URL == b.URL && bytes.Equal(a.Body, b.Body) &&
+		maps.EqualFunc(a.Headers, b.Headers, slices.Equal[[]string])
 }
 
 func messageFromEdits(e repeater.Edits) *model.Message {

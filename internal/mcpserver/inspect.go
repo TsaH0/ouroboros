@@ -7,9 +7,13 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/TsaH0/ouroboros/internal/curl"
+	"github.com/TsaH0/ouroboros/internal/httpenc"
 )
 
 // sensitiveHeaders carry credentials. They are redacted unless the caller
@@ -29,7 +33,19 @@ var sensitiveHeaders = map[string]bool{
 	"x-amz-security-token": true,
 }
 
-func isSensitiveHeader(name string) bool { return sensitiveHeaders[strings.ToLower(name)] }
+// sensitiveWords mark further headers whose names say they carry a secret,
+// such as X-Vault-Token or Ocp-Apim-Subscription-Key.
+var sensitiveWords = []string{"token", "secret", "password", "api-key", "apikey", "session-id", "sessionid", "subscription-key"}
+
+func isSensitiveHeader(name string) bool {
+	name = strings.ToLower(name)
+	return sensitiveHeaders[name] || slices.ContainsFunc(sensitiveWords, func(w string) bool { return strings.Contains(name, w) })
+}
+
+// authSchemes are the authentication schemes shown in front of a redacted
+// credential. Any other first word may itself be part of the secret.
+var authSchemes = map[string]bool{"basic": true, "bearer": true, "digest": true, "negotiate": true, "ntlm": true,
+	"token": true, "hawk": true, "apikey": true, "aws4-hmac-sha256": true}
 
 func redactHeaders(h map[string][]string, include bool) map[string][]string {
 	out := make(map[string][]string, len(h))
@@ -49,7 +65,7 @@ func redactHeaders(h map[string][]string, include bool) map[string][]string {
 
 func redacted(v string) string {
 	// Keep the auth scheme (e.g. "Bearer") — it is useful and not secret.
-	if scheme, _, ok := strings.Cut(v, " "); ok && len(scheme) <= 16 && !strings.Contains(scheme, "=") {
+	if scheme, _, ok := strings.Cut(v, " "); ok && authSchemes[strings.ToLower(scheme)] {
 		return fmt.Sprintf("%s <redacted %d chars>", scheme, len(v)-len(scheme)-1)
 	}
 	return fmt.Sprintf("<redacted %d chars>", len(v))
@@ -62,7 +78,23 @@ type BodyView struct {
 	Returned  int    `json:"returned" jsonschema:"bytes included in content"`
 	Truncated bool   `json:"truncated" jsonschema:"true when more bytes follow; page with offset"`
 	Encoding  string `json:"encoding" jsonschema:"utf-8 or base64 (binary bodies)"`
-	Content   string `json:"content"`
+	// DecodedFrom is the Content-Encoding that was undone.
+	DecodedFrom string `json:"decoded_from,omitempty" jsonschema:"content encoding of the body on the wire; content, size and offsets refer to the decompressed body"`
+	Content     string `json:"content"`
+}
+
+// maxDecodedBody bounds what a compressed body is inflated to.
+const maxDecodedBody = 32 << 20
+
+// viewMessageBody is viewBody on the decompressed form of a body.
+func viewMessageBody(headers map[string][]string, b []byte, offset, maxBytes int) BodyView {
+	out, _, err := httpenc.Decode(headers, b, maxDecodedBody)
+	if err != nil {
+		return viewBody(b, offset, maxBytes)
+	}
+	v := viewBody(out, offset, maxBytes)
+	v.DecodedFrom = headerValue(headers, "Content-Encoding")
+	return v
 }
 
 func viewBody(b []byte, offset, maxBytes int) BodyView {
@@ -125,13 +157,13 @@ func (d *DB) FlowDetail(ctx context.Context, id string, includeBodies bool, maxB
 		Request: MessageView{Version: f.ReqVersion, Headers: redactHeaders(f.ReqHeaders, includeCredentials)},
 	}
 	if includeBodies {
-		b := viewBody(f.ReqBody, 0, maxBytes)
+		b := viewMessageBody(f.ReqHeaders, f.ReqBody, 0, maxBytes)
 		out.Request.Body = &b
 	}
 	if f.Status != 0 || len(f.RespHeaders) > 0 {
 		out.Response = &MessageView{Version: f.RespVersion, Headers: redactHeaders(f.RespHeaders, includeCredentials)}
 		if includeBodies {
-			b := viewBody(f.RespBody, 0, maxBytes)
+			b := viewMessageBody(f.RespHeaders, f.RespBody, 0, maxBytes)
 			out.Response.Body = &b
 		}
 	}
@@ -146,9 +178,9 @@ func (d *DB) FlowBody(ctx context.Context, id, part string, offset, maxBytes int
 	}
 	switch part {
 	case "", "response", "resp":
-		return f.ID, viewBody(f.RespBody, offset, maxBytes), nil
+		return f.ID, viewMessageBody(f.RespHeaders, f.RespBody, offset, maxBytes), nil
 	case "request", "req":
-		return f.ID, viewBody(f.ReqBody, offset, maxBytes), nil
+		return f.ID, viewMessageBody(f.ReqHeaders, f.ReqBody, offset, maxBytes), nil
 	default:
 		return "", BodyView{}, fmt.Errorf("part must be request or response, got %q", part)
 	}
@@ -163,9 +195,6 @@ type CurlExport struct {
 	Warnings []string `json:"warnings,omitempty"`
 }
 
-// skipCurlHeaders are recomputed by curl itself.
-var skipCurlHeaders = map[string]bool{"host": true, "content-length": true, "connection": true, "proxy-connection": true}
-
 // Curl builds a POSIX-shell-safe curl command for the flow's request.
 func (d *DB) Curl(ctx context.Context, id string, includeCredentials bool) (*CurlExport, error) {
 	f, err := d.loadFlow(ctx, id)
@@ -177,10 +206,6 @@ func (d *DB) Curl(ctx context.Context, id string, includeCredentials bool) (*Cur
 
 func buildCurl(f *rawFlow, includeCredentials bool) *CurlExport {
 	out := &CurlExport{FlowID: f.ID, Redacted: !includeCredentials}
-	method := f.Method
-	if method == "" {
-		method = "GET"
-	}
 	target := f.URL
 	if u, err := url.Parse(target); err != nil || u.Scheme == "" {
 		scheme := f.Scheme
@@ -189,37 +214,21 @@ func buildCurl(f *rawFlow, includeCredentials bool) *CurlExport {
 		}
 		target = scheme + "://" + f.Host + target
 	}
-	parts := []string{"curl", "-sS", "-i", "-X", shellQuote(method), shellQuote(target)}
-
-	names := make([]string, 0, len(f.ReqHeaders))
-	for k := range f.ReqHeaders {
-		names = append(names, k)
-	}
-	sort.Strings(names)
-	for _, k := range names {
-		if skipCurlHeaders[strings.ToLower(k)] {
-			continue
-		}
-		for i, v := range f.ReqHeaders[k] {
-			if !includeCredentials && isSensitiveHeader(k) {
-				// Double quotes let the shell expand the variable; the name
-				// is derived from a header name so it is [A-Z0-9_] only.
-				env := envVarName(k, i)
-				out.EnvVars = append(out.EnvVars, env)
-				parts = append(parts, "-H", fmt.Sprintf(`"%s: ${%s}"`, sanitizeHeaderName(k), env))
-				continue
+	cmd, bodyOmitted := curl.Command(curl.Request{Method: f.Method, URL: target, Headers: f.ReqHeaders, Body: f.ReqBody},
+		func(name string, i int) string {
+			if includeCredentials || !isSensitiveHeader(name) {
+				return ""
 			}
-			parts = append(parts, "-H", shellQuote(k+": "+v))
-		}
+			// Double quotes let the shell expand the variable; its name is
+			// derived from a header name so it is [A-Z0-9_] only.
+			env := envVarName(name, i)
+			out.EnvVars = append(out.EnvVars, env)
+			return fmt.Sprintf(`"%s: ${%s}"`, sanitizeHeaderName(name), env)
+		})
+	if bodyOmitted {
+		out.Warnings = append(out.Warnings, fmt.Sprintf("request body is %d bytes of binary data and was omitted; fetch it with get_flow_body", len(f.ReqBody)))
 	}
-	if len(f.ReqBody) > 0 {
-		if utf8.Valid(f.ReqBody) {
-			parts = append(parts, "--data-raw", shellQuote(string(f.ReqBody)))
-		} else {
-			out.Warnings = append(out.Warnings, fmt.Sprintf("request body is %d bytes of binary data and was omitted; fetch it with get_flow_body", len(f.ReqBody)))
-		}
-	}
-	out.Command = strings.Join(parts, " ")
+	out.Command = cmd
 	return out
 }
 
@@ -247,11 +256,6 @@ func sanitizeHeaderName(h string) string {
 		}
 	}
 	return b.String()
-}
-
-// shellQuote wraps s in single quotes, safe for any POSIX shell.
-func shellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // HeaderDiff lists header differences between two messages.
@@ -313,8 +317,8 @@ func (d *DB) CompareFlows(ctx context.Context, idA, idB string, includeCredentia
 		DurationMSA: a.DurationMS, DurationMSB: b.DurationMS, DurationDeltaMS: b.DurationMS - a.DurationMS,
 		RequestHeaders:  diffHeaders(a.ReqHeaders, b.ReqHeaders, includeCredentials),
 		ResponseHeaders: diffHeaders(a.RespHeaders, b.RespHeaders, includeCredentials),
-		RequestBody:     diffBodies(a.ReqBody, b.ReqBody),
-		ResponseBody:    diffBodies(a.RespBody, b.RespBody),
+		RequestBody:     diffBodies(httpenc.Text(a.ReqHeaders, a.ReqBody, maxDecodedBody), httpenc.Text(b.ReqHeaders, b.ReqBody, maxDecodedBody)),
+		ResponseBody:    diffBodies(httpenc.Text(a.RespHeaders, a.RespBody, maxDecodedBody), httpenc.Text(b.RespHeaders, b.RespBody, maxDecodedBody)),
 		Redacted:        !includeCredentials,
 	}, nil
 }

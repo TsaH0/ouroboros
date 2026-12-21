@@ -68,7 +68,8 @@ func (s *Source) Extract(resp *model.Message) string {
 				return ""
 			}
 		}
-		text := string(resp.WireBytes(false))
+		decoded, _ := resp.Decoded()
+		text := string(decoded.WireBytes(false))
 		m := s.re.FindStringSubmatch(text)
 		if len(m) > 1 {
 			return m[1]
@@ -115,9 +116,11 @@ func Analyze(tokens []string) (*Report, error) {
 	seen := map[string]bool{}
 	freq := map[rune]int{}
 	total := 0
-	for _, t := range tokens {
+	runes := make([][]rune, len(tokens))
+	for i, t := range tokens {
 		seen[t] = true
-		n := len([]rune(t))
+		runes[i] = []rune(t)
+		n := len(runes[i])
 		r.MinLen = min(r.MinLen, n)
 		r.MaxLen = max(r.MaxLen, n)
 		for _, c := range t {
@@ -137,8 +140,8 @@ func Analyze(tokens []string) (*Report, error) {
 	// Per-position entropy, bounded by log2(sample size) per position.
 	for pos := 0; pos < r.MinLen; pos++ {
 		pf := map[rune]int{}
-		for _, t := range tokens {
-			pf[[]rune(t)[pos]]++
+		for _, t := range runes {
+			pf[t[pos]]++
 		}
 		h := entropy(pf, len(tokens))
 		r.PositionEntropy = append(r.PositionEntropy, h)

@@ -1,9 +1,12 @@
 package mcpserver
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -680,19 +683,6 @@ func TestAnalysesAndScope(t *testing.T) {
 
 // --- pure helpers ---
 
-func TestShellQuote(t *testing.T) {
-	for in, want := range map[string]string{
-		"plain":       "'plain'",
-		"it's":        `'it'\''s'`,
-		"$(rm -rf ~)": "'$(rm -rf ~)'",
-		"":            "''",
-	} {
-		if got := shellQuote(in); got != want {
-			t.Errorf("shellQuote(%q) = %s, want %s", in, got, want)
-		}
-	}
-}
-
 func TestEnvVarNameIsShellSafe(t *testing.T) {
 	if got := envVarName("X-Api-Key", 0); got != "OUROBOROS_X_API_KEY" {
 		t.Errorf("got %s", got)
@@ -774,5 +764,55 @@ func TestListFindings(t *testing.T) {
 	call(t, cs, "list_findings", map[string]any{"host": "cdn", "status": "false_positive"}, &out)
 	if len(out.Findings) != 1 || out.Findings[0].Notes != "CDN banner" {
 		t.Fatalf("host+status: %+v", out.Findings)
+	}
+}
+
+// Most captured bodies are compressed; they came back as base64 noise.
+func TestCompressedBodiesAreReadable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "z.db")
+	st, err := store.NewSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var z bytes.Buffer
+	zw := gzip.NewWriter(&z)
+	zw.Write([]byte(`{"hidden":"` + strings.Repeat("needle ", 20) + `"}`))
+	zw.Close()
+	f := &model.Flow{ID: "01ZIP", Host: "a.test", Scheme: "https", StartTime: time.Now(), State: model.FlowCompleted,
+		Request: &model.Message{Method: "GET", URL: "https://a.test/", Headers: map[string][]string{
+			"X-Vault-Token": {"hvs.topsecret"}, "Authorization": {"rawsecret value"}}},
+		Response: &model.Message{StatusCode: 200, Body: z.Bytes(), Headers: map[string][]string{
+			"Content-Encoding": {"gzip"}, "Content-Type": {"application/json"}}}}
+	if err := st.SaveFlow(context.Background(), f); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.SaveFinding(context.Background(), &model.Finding{ID: "old", CheckID: "cookie-flags", Title: "Cookie", Host: "a.test",
+		Severity: model.SeverityLow, Evidence: "Set-Cookie: sid=topsecret; Path=/", FlowIDs: []string{f.ID}, Status: model.FindingOpen, CreatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	db := NewDB(path)
+	defer db.Close()
+	cs := connect(t, db)
+
+	var body bodyOut
+	mustCall(t, cs, "get_flow_body", map[string]any{"id": f.ID, "max_bytes": 20}, &body)
+	if body.Encoding != "utf-8" || body.DecodedFrom != "gzip" || !strings.HasPrefix(body.Content, `{"hidden":"needle`) || !body.Truncated {
+		t.Errorf("body = %+v", body)
+	}
+	var found searchFlowsOut
+	mustCall(t, cs, "search_flows", map[string]any{"search": "needle"}, &found)
+	if found.Total != 1 {
+		t.Errorf("search found %d flows", found.Total)
+	}
+	for _, tool := range []string{"get_flow", "export_curl", "list_findings"} {
+		args := map[string]any{"id": f.ID}
+		if tool == "list_findings" {
+			args = nil
+		}
+		var out any
+		if text := call(t, cs, tool, args, &out); strings.Contains(text+fmt.Sprint(out), "topsecret") || strings.Contains(text+fmt.Sprint(out), "rawsecret") {
+			t.Errorf("%s shows a secret: %s", tool, text)
+		}
 	}
 }

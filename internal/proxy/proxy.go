@@ -84,7 +84,8 @@ type Proxy struct {
 	ca            *CACert
 	maxBodyBytes  int64
 	maxWSCapture  int
-	invisiblePort string // upstream port for invisible TLS clients
+	invisiblePort string   // upstream port for invisible TLS clients
+	dialed        sync.Map // local address of every open upstream connection
 	stopCh        chan struct{}
 	closeOnce     sync.Once
 }
@@ -123,7 +124,8 @@ func New(s store.Store, b *bus.Bus, sc scope.Service, is intercept.Service) *Pro
 
 func (p *Proxy) newTransport(h2 bool) *http.Transport {
 	return &http.Transport{
-		Proxy:               p.proxyFunc,
+		Proxy:               p.UpstreamFor,
+		DialContext:         p.dial,
 		MaxIdleConns:        100,
 		MaxIdleConnsPerHost: 10,
 		IdleConnTimeout:     90 * time.Second,
@@ -164,6 +166,14 @@ func (p *Proxy) SetBus(b *bus.Bus) { p.bus.Store(b) }
 // the UI goroutine while request goroutines read them, so the swap is atomic.
 func (p *Proxy) SetInterceptService(svc intercept.Service) {
 	p.interceptSvc.Store(&interceptHolder{svc: svc})
+}
+
+// ResponseInterceptService returns the response intercept rules, or nil.
+func (p *Proxy) ResponseInterceptService() intercept.ResponseService {
+	if h := p.respIntercept.Load(); h != nil {
+		return h.svc
+	}
+	return nil
 }
 
 // SetResponseInterceptService replaces the response intercept rules.
@@ -214,7 +224,10 @@ func (p *Proxy) SetOptions(o Options) error {
 // Options returns the current runtime options.
 func (p *Proxy) Options() Options { return p.opts.Load().Options }
 
-func (p *Proxy) proxyFunc(*http.Request) (*url.URL, error) {
+// UpstreamFor returns the configured upstream proxy, or nil for a direct
+// connection. It has the signature of http.Transport.Proxy, so every tool that
+// sends requests can take the same route as the proxy.
+func (p *Proxy) UpstreamFor(*http.Request) (*url.URL, error) {
 	if o := p.opts.Load(); o != nil && o.upstream != nil {
 		return o.upstream, nil
 	}
@@ -363,7 +376,50 @@ func (p *Proxy) HandleResponseCommandDrop(cmd msg.DropInterceptedResponse) {
 	decideOn(&p.respCh, cmd.FlowID, responseDecision{Action: "drop"})
 }
 
+// dial opens an upstream connection and remembers its local address for as
+// long as it is open, so that isOwn can recognise the proxy's own requests.
+// Transports with a custom dialer only speak HTTP/2 when told to, which is
+// what keeps p.transport on HTTP/1.1.
+func (p *Proxy) dial(ctx context.Context, network, addr string) (net.Conn, error) {
+	c, err := (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext(ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	local := c.LocalAddr().String()
+	p.dialed.Store(local, struct{}{})
+	return &trackedConn{Conn: c, onClose: func() { p.dialed.Delete(local) }}, nil
+}
+
+// isOwn reports whether a client is the proxy itself, which happens when a
+// request for the proxy's own address reaches it. Serving it would loop.
+func (p *Proxy) isOwn(clientAddr string) bool {
+	_, ok := p.dialed.Load(clientAddr)
+	return ok
+}
+
+type trackedConn struct {
+	net.Conn
+	once    sync.Once
+	onClose func()
+}
+
+func (c *trackedConn) Close() error {
+	c.once.Do(c.onClose)
+	return c.Conn.Close()
+}
+
+func (c *trackedConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return c.Close()
+}
+
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if p.isOwn(r.RemoteAddr) {
+		http.Error(w, "this address is the proxy itself", http.StatusLoopDetected)
+		return
+	}
 	if r.Method == http.MethodConnect {
 		p.handleConnect(w, r)
 		return
@@ -420,7 +476,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	if p.scope != nil {
 		flow.ScopeStatus = p.scope.Status(u)
 	}
-	p.publish(msg.FlowStarted{Flow: flow})
+	p.publish(msg.FlowStarted{Flow: flow.Snapshot()})
 
 	if p.ca != nil && (p.scope == nil || p.scope.Evaluate(u)) && !p.passThrough(host) {
 		hijacker, ok := w.(http.Hijacker)
@@ -441,7 +497,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	destConn, err := p.dialTunnel(r.Context(), host)
+	destConn, err := p.DialTunnel(r.Context(), host)
 	if err != nil {
 		p.failFlow(flow, err.Error())
 		http.Error(w, "failed to connect to upstream", http.StatusBadGateway)
@@ -520,13 +576,14 @@ func (p *Proxy) finalizeFlow(flow *model.Flow) {
 		flow.Duration = time.Since(flow.StartTime)
 	}
 	p.saveFlow(flow)
-	p.publish(msg.FlowCompleted{Flow: flow})
+	p.publish(msg.FlowCompleted{Flow: flow.Snapshot()})
 }
 
 // saveFlow stores flow even if the client has gone away. Traffic must keep
 // moving when the store fails, so the error is reported rather than returned.
+// The store gets its own copy: a held flow still changes after it is saved.
 func (p *Proxy) saveFlow(flow *model.Flow) {
-	if err := p.store.SaveFlow(context.Background(), flow); err != nil {
+	if err := p.store.SaveFlow(context.Background(), flow.Snapshot()); err != nil {
 		p.logf("proxy: flow %s was not saved: %v", flow.ID, err)
 	}
 }

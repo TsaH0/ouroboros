@@ -21,10 +21,10 @@ func (v *reconView) ID() string {
 func (v *reconView) Title() string { return "Recon" }
 func (v *reconView) View() string  { return v.ReconModel.View().Content }
 func (v *reconView) HelpText() string {
-	return "enter: run  tab/S-tab: tabs  q: back"
+	return "enter: run / new target  tab/S-tab: tabs  q: back"
 }
 func (v *reconView) IsEditing() bool {
-	return v.ReconModel.summary == nil && !v.ReconModel.loading && !v.ReconModel.scopeBlocked
+	return v.ReconModel.summary == nil && !v.ReconModel.loading // typing a target, or answering y/n
 }
 func (v *reconView) Focus() {}
 func (v *reconView) Blur()  {}
@@ -124,12 +124,9 @@ func (v *scopeView) HelpText() string {
 func (v *scopeView) IsEditing() bool {
 	return v.ScopeModel.adding || v.ScopeModel.searching || v.ScopeModel.addingPreset
 }
-func (v *scopeView) Focus() {}
-func (v *scopeView) Blur()  {}
-func (v *scopeView) Resize(w, h int) {
-	v.ScopeModel.width = w
-	v.ScopeModel.height = h
-}
+func (v *scopeView) Focus()          {}
+func (v *scopeView) Blur()           {}
+func (v *scopeView) Resize(w, h int) { v.ScopeModel.resize(w, h) }
 func (v *scopeView) Update(mgs tea.Msg) (workspace.View, tea.Cmd) {
 	updated, cmd := v.ScopeModel.Update(mgs)
 	return &scopeView{ScopeModel: &updated, id: v.id}, cmd

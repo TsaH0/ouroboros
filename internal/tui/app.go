@@ -38,7 +38,8 @@ type AppModel struct {
 
 	// Workspace.
 	ws             *workspace.Manager
-	interceptModel *InterceptModel // queue of paused flows; outlives its pane
+	interceptModel *InterceptModel   // queue of paused flows; outlives its pane
+	repeaterTabs   *repeaterTabsView // workspace 3; outlives its pane too
 	viewSeq        uint64
 	width, height  int
 	ready          bool
@@ -335,13 +336,16 @@ func (m *AppModel) replay(ctx context.Context, v repeaterSendMsg) repeaterResult
 	return repeaterResultMsg{resp: resp, err: err, duration: time.Since(start)}
 }
 
-// deliverToRepeaters hands a replay result to the floating repeater (it is
-// not a workspace pane, so a workspace broadcast would miss it) and to the
-// panes. Each repeater view ignores results addressed to another one.
+// deliverToRepeaters hands a replay result to the panes and to the repeaters
+// a workspace broadcast would miss: the floating one, and the tabs while
+// their pane is closed. Each ignores results addressed to another one.
 func (m *AppModel) deliverToRepeaters(result tea.Msg) tea.Cmd {
 	var cmd tea.Cmd
 	if rv, ok := m.floating.(*repeaterView); ok {
 		m.floating, cmd = rv.Update(result)
+	}
+	if m.repeaterTabs != nil && m.findView(is[*repeaterTabsView]) == nil {
+		m.repeaterTabs.Update(result)
 	}
 	return tea.Batch(cmd, m.updatePanes(result))
 }

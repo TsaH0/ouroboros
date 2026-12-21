@@ -429,7 +429,34 @@ func (s *SQLiteStore) ClearFlows(ctx context.Context) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if err := s.compact(ctx); err != nil {
+		return fmt.Errorf("%w: %w", ErrNotCompacted, err)
+	}
+	return nil
+}
+
+// ErrNotCompacted is returned by ClearFlows when the flows are deleted but
+// their bytes may still be in the database file.
+var ErrNotCompacted = errors.New("history deleted, but the database file could not be compacted")
+
+// compact rewrites the database so that deleted rows, which SQLite only marks
+// as free, are gone from the file and its write-ahead log. It renumbers the
+// rowids that flows_fts refers to, so flows must be empty.
+func (s *SQLiteStore) compact(ctx context.Context) error {
+	if _, err := s.db.ExecContext(ctx, `VACUUM`); err != nil {
+		return err
+	}
+	var busy, logged, moved int
+	if err := s.db.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logged, &moved); err != nil {
+		return err
+	}
+	if busy != 0 {
+		return errors.New("another process is reading it")
+	}
+	return nil
 }
 
 type scannable interface {

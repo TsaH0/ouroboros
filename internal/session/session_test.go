@@ -96,3 +96,23 @@ func TestValidationAndExtractFailure(t *testing.T) {
 		t.Fatal("expected extract error")
 	}
 }
+
+// Macros went out directly even when the operator had set an upstream proxy.
+func TestMacrosUseTheUpstreamProxy(t *testing.T) {
+	var viaProxy atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		viaProxy.Add(1)
+		fmt.Fprint(w, "token=abc")
+	}))
+	defer up.Close()
+	pu, _ := url.Parse(up.URL)
+	h := New(NewClient(func(*http.Request) (*url.URL, error) { return pu, nil }))
+	if err := h.Set([]Rule{{Name: "t", Enabled: true, Hosts: "*", MacroURL: "http://login.test/", Extract: `token=(\w+)`, Target: "header:X-T"}}); err != nil {
+		t.Fatal(err)
+	}
+	u, _ := url.Parse("https://a.test/")
+	r := &proxy.Request{Method: "GET", URL: u, Header: http.Header{}}
+	if err := h.Apply(context.Background(), r); err != nil || r.Header.Get("X-T") != "abc" || viaProxy.Load() != 1 {
+		t.Errorf("header %q, %d requests through the proxy, %v", r.Header.Get("X-T"), viaProxy.Load(), err)
+	}
+}

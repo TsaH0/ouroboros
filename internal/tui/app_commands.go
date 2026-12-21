@@ -73,9 +73,11 @@ func (m *AppModel) executeCommand(input string) (tea.Model, tea.Cmd) {
 	}
 
 	if ms := m.paletteMatches(input); len(ms) > 0 {
-		if c := ms[clampCursor(m.paletteIdx, len(ms))]; c.run != nil {
-			return m, c.run(m)
+		c := ms[clampCursor(m.paletteIdx, len(ms))]
+		if c.run == nil { // a ":" command, handled above by its full name
+			return m.executeCommand(c.name)
 		}
+		return m, c.run(m)
 	}
 	m.toast = "Unknown command: " + name
 	return m, nil
@@ -102,7 +104,7 @@ func (m *AppModel) paletteCommands() []paletteCmd {
 		paletteCmd{"match-replace", "Edit Match & Replace rules", func(m *AppModel) tea.Cmd { return m.openSettings(0) }},
 		paletteCmd{"options", "Proxy & scanner options (HTTP/2, pass-through, upstream, response intercept)", func(m *AppModel) tea.Cmd { return m.openSettings(1) }},
 		paletteCmd{"extensions", "Loaded Starlark extensions and their log", func(m *AppModel) tea.Cmd { return m.openSettings(2) }},
-		paletteCmd{"intercept", "Toggle request interception (T)", (*AppModel).toggleIntercept},
+		paletteCmd{"toggle-intercept", "Toggle request interception (T)", (*AppModel).toggleIntercept},
 		paletteCmd{"send-to", "Send selected flow to… (Ctrl+S)", (*AppModel).openSendTo},
 		paletteCmd{"inspect", "Inspect selected flow (I)", func(m *AppModel) tea.Cmd {
 			if s := m.focusedFlowSource(); s != nil {

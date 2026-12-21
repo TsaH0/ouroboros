@@ -64,11 +64,17 @@ func LoadOrGenerateCA() (*CACert, error) {
 		return ca, nil
 	}
 
-	if ca, err := loadCAFromDisk(certPath, keyPath); err == nil {
+	ca, err := loadCAFromDisk(certPath, keyPath)
+	if err == nil {
 		return ca, nil
 	}
+	// Only a missing CA is created. Replacing a damaged or unreadable one
+	// would silently break every client that trusts it.
+	if fileExists(certPath) || fileExists(keyPath) {
+		return nil, fmt.Errorf("the CA in %s cannot be used: %w (restore ca.pem and ca-key.pem, or move both away to create a new CA)", dir, err)
+	}
 
-	ca, err := generateCA()
+	ca, err = generateCA()
 	if err != nil {
 		return nil, fmt.Errorf("generate CA: %w", err)
 	}
@@ -76,6 +82,11 @@ func LoadOrGenerateCA() (*CACert, error) {
 		return nil, fmt.Errorf("save CA: %w", err)
 	}
 	return ca, nil
+}
+
+func fileExists(path string) bool {
+	_, err := os.Lstat(path)
+	return err == nil
 }
 
 func loadCAFromDisk(certPath, keyPath string) (*CACert, error) {

@@ -16,22 +16,32 @@ import (
 	"time"
 )
 
-// dialTunnel opens a raw TCP connection to addr for a pass-through CONNECT
-// tunnel, honouring the configured upstream proxy.
-func (p *Proxy) dialTunnel(ctx context.Context, addr string) (net.Conn, error) {
-	d := &net.Dialer{Timeout: 10 * time.Second}
+// DialTunnel opens a raw TCP connection to addr for a pass-through CONNECT
+// tunnel or a raw send, honouring the configured upstream proxy.
+func (p *Proxy) DialTunnel(ctx context.Context, addr string) (net.Conn, error) {
 	o := p.opts.Load()
 	if o == nil || o.upstream == nil {
-		return d.DialContext(ctx, "tcp", addr)
+		return p.dial(ctx, "tcp", addr)
 	}
-	return dialVia(ctx, d, o.upstream, addr)
+	return dialVia(ctx, p.dial, o.upstream, addr)
+}
+
+type dialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+
+// setHandshakeDeadline bounds a proxy handshake on conn.
+func setHandshakeDeadline(ctx context.Context, conn net.Conn) {
+	dl, ok := ctx.Deadline()
+	if !ok {
+		dl = time.Now().Add(15 * time.Second)
+	}
+	_ = conn.SetDeadline(dl)
 }
 
 // dialVia reaches addr through an http(s) or socks5 proxy.
-func dialVia(ctx context.Context, d *net.Dialer, proxy *url.URL, addr string) (net.Conn, error) {
+func dialVia(ctx context.Context, dial dialFunc, proxy *url.URL, addr string) (net.Conn, error) {
 	switch proxy.Scheme {
 	case "socks5", "socks5h":
-		conn, err := d.DialContext(ctx, "tcp", hostPortDefault(proxy, "1080"))
+		conn, err := dial(ctx, "tcp", hostPortDefault(proxy, "1080"))
 		if err != nil {
 			return nil, err
 		}
@@ -40,11 +50,7 @@ func dialVia(ctx context.Context, d *net.Dialer, proxy *url.URL, addr string) (n
 			user = proxy.User.Username()
 			pass, _ = proxy.User.Password()
 		}
-		if dl, ok := ctx.Deadline(); ok {
-			_ = conn.SetDeadline(dl)
-		} else {
-			_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
-		}
+		setHandshakeDeadline(ctx, conn)
 		if err := socks5Handshake(conn, addr, user, pass); err != nil {
 			conn.Close()
 			return nil, fmt.Errorf("socks5 %s: %w", proxy.Host, err)
@@ -56,10 +62,11 @@ func dialVia(ctx context.Context, d *net.Dialer, proxy *url.URL, addr string) (n
 		if proxy.Scheme == "https" {
 			port = "443"
 		}
-		conn, err := d.DialContext(ctx, "tcp", hostPortDefault(proxy, port))
+		conn, err := dial(ctx, "tcp", hostPortDefault(proxy, port))
 		if err != nil {
 			return nil, err
 		}
+		setHandshakeDeadline(ctx, conn)
 		if proxy.Scheme == "https" {
 			tc := tls.Client(conn, &tls.Config{ServerName: proxy.Hostname(), MinVersion: tls.VersionTLS12})
 			if err := tc.HandshakeContext(ctx); err != nil {
@@ -88,6 +95,7 @@ func dialVia(ctx context.Context, d *net.Dialer, proxy *url.URL, addr string) (n
 			conn.Close()
 			return nil, fmt.Errorf("upstream proxy refused CONNECT: %s", resp.Status)
 		}
+		_ = conn.SetDeadline(time.Time{})
 		return &readBufferedConn{Conn: conn, br: br}, nil
 	}
 	return nil, fmt.Errorf("unsupported upstream proxy scheme %q", proxy.Scheme)

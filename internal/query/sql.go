@@ -56,6 +56,13 @@ func like(col, v string) (string, []any) {
 	return fmt.Sprintf(`lower(COALESCE(%s,'')) LIKE lower(?) ESCAPE '\'`, col), []any{likePattern(v)}
 }
 
+// headerLike matches a needle against each "Name: value" line of a column that
+// holds headers as a JSON object of arrays.
+func headerLike(col, v string) (string, []any) {
+	return fmt.Sprintf(`EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(%s) THEN %s ELSE '{}' END) h, json_each(h.value) v
+		WHERE lower(h.key || ': ' || v.value) LIKE lower(?) ESCAPE '\')`, col, col), []any{"%" + likeEscape(v) + "%"}
+}
+
 // ftsPhrase quotes a needle as an FTS5 string literal.
 func ftsPhrase(v string) string {
 	return `"` + strings.ReplaceAll(v, `"`, `""`) + `"`
@@ -78,8 +85,8 @@ func (t Term) sql() (string, []any, error) {
 			f, fa := fts("url req resp", t.Value)
 			return "(" + c + " OR " + f + ")", append(a, fa...), nil
 		case "header":
-			c1, a1 := like("req_headers", t.Value)
-			c2, a2 := like("resp_headers", t.Value)
+			c1, a1 := headerLike("req_headers", t.Value)
+			c2, a2 := headerLike("resp_headers", t.Value)
 			return "(" + c1 + " OR " + c2 + ")", append(a1, a2...), nil
 		}
 		if short {
@@ -129,7 +136,8 @@ func (t Term) sql() (string, []any, error) {
 	case "state":
 		return "lower(state) = lower(?)", []any{t.Value}, nil
 	case "tag":
-		return `lower(tags) LIKE lower(?) ESCAPE '\'`, []any{`%"` + likeEscape(t.Value) + `"%`}, nil
+		return `EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(tags) THEN tags ELSE '[]' END) WHERE lower(value) = lower(?))`,
+			[]any{t.Value}, nil
 	case "id":
 		return `id LIKE ? ESCAPE '\'`, []any{likeEscape(strings.ToUpper(t.Value)) + "%"}, nil
 	case "ext":
@@ -137,8 +145,8 @@ func (t Term) sql() (string, []any, error) {
 		var args []any
 		for _, e := range splitList(t.Value) {
 			e = likeEscape(strings.TrimPrefix(strings.ToLower(e), "."))
-			ors = append(ors, `(lower(path) LIKE ? ESCAPE '\' OR lower(path) LIKE ? ESCAPE '\')`)
-			args = append(args, "%."+e, "%."+e+`?%`)
+			ors = append(ors, `lower(substr(path, 1, instr(path || '?', '?') - 1)) LIKE ? ESCAPE '\'`)
+			args = append(args, "%."+e)
 		}
 		return "(" + strings.Join(ors, " OR ") + ")", args, nil
 	case "has":

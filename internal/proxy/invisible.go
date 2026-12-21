@@ -3,8 +3,10 @@ package proxy
 import (
 	"bufio"
 	"context"
+	"errors"
 	"net"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -37,6 +39,12 @@ type invisibleListener struct {
 func (l *invisibleListener) loop() {
 	for {
 		c, err := l.Listener.Accept()
+		if errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) || errors.Is(err, syscall.ECONNABORTED) {
+			// Out of descriptors, or a client that gave up: both pass.
+			l.p.logf("proxy: accept: %v; retrying", err)
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
 		if err != nil {
 			l.errMu.Lock()
 			l.err = err
@@ -59,6 +67,10 @@ func (l *invisibleListener) classify(c net.Conn) {
 	}
 	conn := &readBufferedConn{Conn: c, br: br}
 	if first[0] == 0x16 && l.p.ca != nil { // TLS handshake record
+		if l.p.isOwn(c.RemoteAddr().String()) {
+			c.Close()
+			return
+		}
 		l.p.serveMITM(context.Background(), conn, "", c.RemoteAddr().String(), nil)
 		return
 	}

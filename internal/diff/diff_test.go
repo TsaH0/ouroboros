@@ -1,7 +1,9 @@
 package diff
 
 import (
+	"fmt"
 	"math/rand"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -79,5 +81,32 @@ func TestHugeInputFallsBackToApproximate(t *testing.T) {
 	}
 	if ga, gb := rebuild(r); ga != a || gb != b {
 		t.Fatal("rebuild mismatch")
+	}
+}
+
+// Two unrelated files kept every search step in memory: gigabytes, enough to
+// have the whole program killed.
+func TestUnrelatedInputsUseLittleMemory(t *testing.T) {
+	var a, b strings.Builder
+	for i := range 4000 {
+		fmt.Fprintf(&a, "a%d\n", i)
+		fmt.Fprintf(&b, "b%d\n", i)
+	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	r := Lines(a.String(), b.String())
+	runtime.ReadMemStats(&after)
+	if n := (after.TotalAlloc - before.TotalAlloc) >> 20; n > 100 {
+		t.Errorf("allocated %d MiB", n)
+	}
+	if x, y := rebuild(r); x != a.String() || y != b.String() || r.Identical {
+		t.Error("the diff does not describe the inputs")
+	}
+}
+
+func TestDifferentBinaryDataIsNotIdentical(t *testing.T) {
+	r := Words("a \xff\xfe b", "a \xfe\xff b")
+	if x, y := rebuild(r); r.Identical || x != "a \xff\xfe b" || y != "a \xfe\xff b" {
+		t.Errorf("identical=%v chunks=%+v", r.Identical, r.Chunks)
 	}
 }

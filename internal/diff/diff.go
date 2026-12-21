@@ -3,6 +3,7 @@
 package diff
 
 import (
+	"slices"
 	"strings"
 	"unicode"
 )
@@ -33,8 +34,12 @@ type Result struct {
 	Approximate bool
 }
 
-// MaxTokens bounds the exact diff (Myers is O((N+M)·D) time and memory).
-const MaxTokens = 20000
+// MaxTokens and maxEdits bound the exact diff: Myers takes O((N+M)·D) time and
+// O(D²) memory for D edits.
+const (
+	MaxTokens = 20000
+	maxEdits  = 2000
+)
 
 // Lines diffs line by line.
 func Lines(a, b string) Result { return run(splitKeep(a, '\n'), splitKeep(b, '\n')) }
@@ -72,9 +77,8 @@ func splitKeep(s string, sep byte) []string {
 
 func words(s string) []string {
 	var out []string
-	var cur strings.Builder
-	kind := -1
-	for _, r := range s {
+	start, kind := 0, -1
+	for i, r := range s {
 		k := 0
 		switch {
 		case unicode.IsSpace(r):
@@ -84,15 +88,14 @@ func words(s string) []string {
 		default:
 			k = 3 // punctuation: one token each
 		}
-		if cur.Len() > 0 && (k != kind || k == 3) {
-			out = append(out, cur.String())
-			cur.Reset()
+		if i > start && (k != kind || k == 3) {
+			out = append(out, s[start:i])
+			start = i
 		}
-		cur.WriteRune(r)
 		kind = k
 	}
-	if cur.Len() > 0 {
-		out = append(out, cur.String())
+	if start < len(s) {
+		out = append(out, s[start:])
 	}
 	return out
 }
@@ -129,12 +132,16 @@ func run(a, b []string) Result {
 	ma, mb := a[pre:len(a)-suf], b[pre:len(b)-suf]
 	if len(ma)+len(mb) > MaxTokens {
 		res.Approximate = true
-		add(Delete, ma)
-		add(Insert, mb)
-	} else {
-		for _, e := range myers(ma, mb) {
+	} else if script, ok := myers(ma, mb); ok {
+		for _, e := range script {
 			add(e.op, e.toks)
 		}
+	} else {
+		res.Approximate = true
+	}
+	if res.Approximate {
+		add(Delete, ma)
+		add(Insert, mb)
 	}
 	add(Equal, a[len(a)-suf:])
 	res.Identical = res.Added == 0 && res.Removed == 0
@@ -146,18 +153,19 @@ type edit struct {
 	toks []string
 }
 
-// myers returns the shortest edit script from a to b.
-func myers(a, b []string) []edit {
+// myers returns the shortest edit script from a to b, or false when it is
+// longer than maxEdits.
+func myers(a, b []string) ([]edit, bool) {
 	n, m := len(a), len(b)
 	if n == 0 && m == 0 {
-		return nil
+		return nil, true
 	}
-	max := n + m
-	off := max
-	v := make([]int, 2*max+2)
-	var trace [][]int
-	for d := 0; d <= max; d++ {
-		trace = append(trace, append([]int(nil), v...))
+	limit := min(n+m, maxEdits)
+	off := limit + 1
+	v := make([]int, 2*limit+3)
+	var trace [][]int // trace[d] holds diagonals -d-1..d+1 as step d found them
+	for d := 0; d <= limit; d++ {
+		trace = append(trace, slices.Clone(v[off-d-1:off+d+2]))
 		for k := -d; k <= d; k += 2 {
 			var x int
 			if k == -d || (k != d && v[off+k-1] < v[off+k+1]) {
@@ -172,19 +180,19 @@ func myers(a, b []string) []edit {
 			}
 			v[off+k] = x
 			if x >= n && y >= m {
-				return backtrack(trace, a, b, d, off)
+				return backtrack(trace, a, b, d), true
 			}
 		}
 	}
-	return nil
+	return nil, false
 }
 
-func backtrack(trace [][]int, a, b []string, d, off int) []edit {
+func backtrack(trace [][]int, a, b []string, d int) []edit {
 	x, y := len(a), len(b)
 	var rev []edit
 	push := func(op Op, tok string) { rev = append(rev, edit{op: op, toks: []string{tok}}) }
 	for ; d > 0; d-- {
-		v := trace[d]
+		v, off := trace[d], d+1
 		k := x - y
 		var pk int
 		if k == -d || (k != d && v[off+k-1] < v[off+k+1]) {

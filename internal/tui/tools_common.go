@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"charm.land/bubbles/v2/textarea"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
@@ -141,6 +142,15 @@ func sideBySide(left, right string, leftW, totalW, height int) string {
 	r := lipgloss.NewStyle().Width(max(1, totalW-leftW-1)).MaxWidth(max(1, totalW-leftW-1)).Height(height).MaxHeight(height).
 		Border(lipgloss.NormalBorder(), false, false, false, true).BorderForeground(lipgloss.Color("238")).Render(right)
 	return lipgloss.JoinHorizontal(lipgloss.Top, l, r)
+}
+
+// newTextarea returns a multi-line input. The widget's default refuses new
+// lines after 99 of them.
+func newTextarea(placeholder string) textarea.Model {
+	in := textarea.New()
+	in.Placeholder = placeholder
+	in.MaxHeight = 9999
+	return in
 }
 
 func bg() context.Context { return context.Background() }

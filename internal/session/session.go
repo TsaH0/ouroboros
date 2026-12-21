@@ -106,13 +106,24 @@ type Handler struct {
 	now    func() time.Time
 }
 
-// New returns a handler that runs macros with client (nil = 15s timeout,
-// no redirects followed).
+// New returns a handler that runs macros with client (nil = NewClient without
+// a proxy).
 func New(client *http.Client) *Handler {
 	if client == nil {
-		client = &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		client = NewClient(nil)
 	}
 	return &Handler{cache: map[string]cached{}, client: client, now: time.Now}
+}
+
+// NewClient returns a macro client that sends through the proxy that proxyFor
+// selects, as http.Transport.Proxy does.
+func NewClient(proxyFor func(*http.Request) (*url.URL, error)) *http.Client {
+	return &http.Client{
+		Timeout:       15 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Transport: &http.Transport{Proxy: proxyFor, ForceAttemptHTTP2: true, MaxIdleConns: 10,
+			IdleConnTimeout: time.Minute, TLSHandshakeTimeout: 10 * time.Second},
+	}
 }
 
 // Set validates and installs rules, clearing cached values.

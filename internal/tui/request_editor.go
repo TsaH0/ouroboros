@@ -49,12 +49,10 @@ type requestEditor struct {
 func newRequestEditor(req *model.Message, truncated bool) requestEditor {
 	e := requestEditor{
 		methodIn: textinput.New(), urlIn: textinput.New(),
-		headersIn: textarea.New(), bodyIn: textarea.New(),
+		headersIn: newTextarea("Content-Type: application/json"), bodyIn: newTextarea(`{"key": "value"}`),
 	}
 	e.methodIn.Placeholder = "GET"
 	e.urlIn.Placeholder = "https://example.com/api"
-	e.headersIn.Placeholder = "Content-Type: application/json"
-	e.bodyIn.Placeholder = `{"key": "value"}`
 	e.load(req, truncated)
 	return e
 }

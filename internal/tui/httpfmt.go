@@ -2,13 +2,10 @@ package tui
 
 import (
 	"bytes"
-	"compress/gzip"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
-	"sort"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -16,6 +13,8 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/atotto/clipboard"
 
+	"github.com/TsaH0/ouroboros/internal/curl"
+	"github.com/TsaH0/ouroboros/internal/httpenc"
 	"github.com/TsaH0/ouroboros/internal/model"
 )
 
@@ -116,22 +115,19 @@ func maybePrettyJSON(data []byte, headers map[string][]string, pretty bool) ([]b
 }
 
 // renderBody renders a body that may be binary, compressed or very long. It
-// decompresses gzip and never emits control bytes that corrupt the terminal.
+// decompresses what it can and never emits control bytes that corrupt the terminal.
 func renderBody(data []byte, headers map[string][]string, label string, opts bodyOptions) string {
 	if len(data) == 0 {
 		return stMuted.Render("(" + label + ": empty)")
 	}
 	prefix := ""
-	if enc := strings.ToLower(headerGet(headers, "content-encoding")); strings.Contains(enc, "gzip") {
-		if dec, err := tryGzip(data); err == nil {
-			note := fmt.Sprintf("[decompressed gzip %d bytes]", len(dec))
-			if len(dec) > gzipPreviewLimit {
-				dec = dec[:gzipPreviewLimit]
-				note = fmt.Sprintf("[decompressed gzip: first %d bytes, truncated]", gzipPreviewLimit)
-			}
-			prefix = stMuted.Render(note) + "\n"
-			data = dec
+	if dec, complete, err := httpenc.Decode(headers, data, prettyJSONLimit); err == nil {
+		enc := sanitizeForTUI(headerGet(headers, "content-encoding"))
+		note := fmt.Sprintf("[decompressed %s %d bytes]", enc, len(dec))
+		if !complete {
+			note = fmt.Sprintf("[decompressed %s: first %d bytes, truncated]", enc, len(dec))
 		}
+		prefix, data = stMuted.Render(note)+"\n", dec
 	}
 	if pretty, ok := maybePrettyJSON(data, headers, opts.pretty); ok {
 		data = pretty
@@ -156,21 +152,12 @@ func clip(data []byte, limit int) ([]byte, bool) {
 	return data[:limit], true
 }
 
-// trimPartialRune drops the bytes of a UTF-8 character that a cut split, so
-// clipped text is not mistaken for binary data.
+// trimPartialRune removes a UTF-8 character that cutting data split.
 func trimPartialRune(data []byte, cut bool) []byte {
 	if !cut {
 		return data
 	}
-	for i := 1; i < utf8.UTFMax && i <= len(data); i++ {
-		if c := data[len(data)-i]; utf8.RuneStart(c) {
-			if !utf8.FullRune(data[len(data)-i:]) {
-				return data[:len(data)-i]
-			}
-			break
-		}
-	}
-	return data
+	return httpenc.TrimPartialRune(data)
 }
 
 func clipNote(cut bool, limit int) string {
@@ -206,35 +193,17 @@ func isBinary(data []byte) bool {
 	return nonPrint > len(sample)/10
 }
 
-// sanitizeForTUI replaces every control character except tab and newline
-// with '·' so text from the network cannot drive the terminal.
+// sanitizeForTUI replaces control characters (except tab and newline) and
+// text direction marks with '·', so text from the network can neither drive
+// the terminal nor disguise itself.
 func sanitizeForTUI(s string) string {
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	return strings.Map(func(r rune) rune {
-		if r != '\t' && r != '\n' && unicode.IsControl(r) {
+		if r != '\t' && r != '\n' && (unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r)) {
 			return '·'
 		}
 		return r
 	}, s)
-}
-
-// gzipPreviewLimit bounds decompression for display.
-const gzipPreviewLimit = viewerBodyLimit
-
-// tryGzip decompresses at most gzipPreviewLimit+1 bytes; a result longer
-// than gzipPreviewLimit means the body was truncated.
-func tryGzip(data []byte) ([]byte, error) {
-	r, err := gzip.NewReader(bytes.NewReader(data))
-	if err != nil {
-		return nil, err
-	}
-	defer r.Close()
-	out, err := io.ReadAll(io.LimitReader(r, gzipPreviewLimit+1))
-	if err != nil && len(out) == 0 {
-		return nil, err
-	}
-	// A capture cut at the size limit ends mid-stream: show what decoded.
-	return out, nil
 }
 
 // hexDump formats up to limit bytes as offset, hex and ASCII columns.
@@ -307,9 +276,6 @@ func buildCurlFromFlow(flow *model.Flow) string {
 }
 
 func buildCurlFromParts(method, rawURL, scheme, host string, headers map[string][]string, body []byte) string {
-	if method == "" {
-		method = "GET"
-	}
 	target := rawURL
 	if u, err := url.Parse(target); err != nil || u.Scheme == "" {
 		if scheme == "" {
@@ -317,28 +283,11 @@ func buildCurlFromParts(method, rawURL, scheme, host string, headers map[string]
 		}
 		target = scheme + "://" + host + target
 	}
-	quote := func(s string) string {
-		return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+	cmd, bodyOmitted := curl.Command(curl.Request{Method: method, URL: target, Headers: headers, Body: body}, nil)
+	if bodyOmitted {
+		cmd += " # binary request body left out"
 	}
-	parts := []string{"curl", "-sS", "-i", "-X", quote(method), quote(target)}
-	names := make([]string, 0, len(headers))
-	for k := range headers {
-		names = append(names, k)
-	}
-	sort.Strings(names)
-	for _, k := range names {
-		lk := strings.ToLower(k)
-		if lk == "content-length" || lk == "connection" || lk == "proxy-connection" {
-			continue
-		}
-		for _, v := range headers[k] {
-			parts = append(parts, "-H", quote(k+": "+v))
-		}
-	}
-	if len(body) > 0 && utf8.Valid(body) {
-		parts = append(parts, "--data-raw", quote(string(body)))
-	}
-	return strings.Join(parts, " ")
+	return cmd
 }
 
 // copyCurlNote copies curl to the clipboard and returns the message to show.

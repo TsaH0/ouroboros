@@ -68,3 +68,11 @@ func TestOptionLikeTechnologyNamesAreSkipped(t *testing.T) {
 		t.Fatalf("err = %v, ran %q %v; want nothing executed", err, runner.name, runner.args)
 	}
 }
+
+// The names searchsploit really uses.
+func TestRealOutputKeys(t *testing.T) {
+	got := parseSearchSploitOutput(`{"SEARCH":"x","DB_PATH_EXPLOIT":"/usr/share/exploitdb","RESULTS_EXPLOIT":[{"Title":"A","EDB-ID":"1","Path":"/p/1.py"}],"DB_PATH_SHELLCODE":"/s","RESULTS_SHELLCODE":[]}`)
+	if len(got) != 1 || got[0].Title != "A" || got[0].ExploitRef != "/p/1.py" {
+		t.Fatalf("findings = %+v", got)
+	}
+}

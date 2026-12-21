@@ -14,7 +14,6 @@ package query
 
 import (
 	"fmt"
-	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -202,6 +201,10 @@ func parseTerm(tk token) (Term, error) {
 			return t, fmt.Errorf("in: expects scope, out or unknown")
 		}
 		t.Field = "in"
+	case "method", "source", "proto", "ext":
+		if len(splitList(t.Value)) == 0 {
+			return t, fmt.Errorf("%s: needs at least one value", t.Field)
+		}
 	case "has":
 		switch strings.ToLower(t.Value) {
 		case "response", "resp", "error", "notes", "tags":
@@ -260,15 +263,37 @@ func parseRange(v string) (int, int, error) {
 func globOrContains(s, pattern string) bool {
 	s, pattern = strings.ToLower(s), strings.ToLower(pattern)
 	if strings.ContainsAny(pattern, "*?") {
-		ok, _ := path.Match(pattern, s)
-		if ok {
-			return true
-		}
-		// path.Match treats '/' specially; fall back to a slash-free compare.
-		ok, _ = path.Match(strings.ReplaceAll(pattern, "/", "\x00"), strings.ReplaceAll(s, "/", "\x00"))
-		return ok
+		return glob(pattern, s)
 	}
 	return strings.Contains(s, pattern)
+}
+
+// glob reports whether pattern matches all of s, where '*' stands for any
+// characters, also '/', and '?' for one. Nothing else is special, exactly as
+// in the LIKE pattern the same term becomes in SQL.
+func glob(pattern, s string) bool {
+	p, t := []rune(pattern), []rune(s)
+	i, j := 0, 0
+	star, mark := -1, 0 // last '*' and where its match ends
+	for j < len(t) {
+		switch {
+		case i < len(p) && p[i] == '*':
+			star, mark = i, j
+			i++
+		case i < len(p) && (p[i] == '?' || p[i] == t[j]):
+			i++
+			j++
+		case star >= 0:
+			mark++
+			i, j = star+1, mark
+		default:
+			return false
+		}
+	}
+	for i < len(p) && p[i] == '*' {
+		i++
+	}
+	return i == len(p)
 }
 
 func splitList(v string) []string {

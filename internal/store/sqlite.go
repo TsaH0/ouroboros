@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"os"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -21,10 +23,25 @@ type SQLiteStore struct {
 	db *sql.DB
 }
 
+// FileURI returns the SQLite URI of a file. The characters that have a meaning
+// in a URI are escaped, so any path names exactly that file.
+func FileURI(path string) string {
+	return "file:" + strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23").Replace(path)
+}
+
 // NewSQLiteStore opens or creates a SQLite database at path, runs migrations,
 // and enables WAL mode.
 func NewSQLiteStore(path string) (*SQLiteStore, error) {
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(10000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)", path)
+	// Create the file first: SQLite would let other users read it, and it
+	// holds captured credentials. The -wal and -shm files copy its mode.
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	dsn := FileURI(path) + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(10000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
@@ -268,7 +285,8 @@ func (s *SQLiteStore) ListScopePresets(ctx context.Context) ([]scope.Preset, err
 
 func (s *SQLiteStore) SaveScopePreset(ctx context.Context, p *scope.Preset) error {
 	_, err := s.db.ExecContext(ctx,
-		`INSERT OR REPLACE INTO scope_presets (id, name, created_at, updated_at) VALUES (?,?,?,?)`,
+		`INSERT INTO scope_presets (id, name, created_at, updated_at) VALUES (?,?,?,?)
+		ON CONFLICT(id) DO UPDATE SET name=excluded.name, updated_at=excluded.updated_at`,
 		p.ID, p.Name,
 		p.CreatedAt.UTC().Format(time.RFC3339Nano),
 		p.UpdatedAt.UTC().Format(time.RFC3339Nano),

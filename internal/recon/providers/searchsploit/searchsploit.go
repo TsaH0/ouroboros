@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/TsaH0/ouroboros/internal/recon"
@@ -66,18 +67,20 @@ func (p *Provider) collectSearchTerms() []string {
 }
 
 // parseSearchSploitOutput parses the JSON output of `searchsploit --json`.
-// Format: {"RESULTS_SEARCH": [...], "RESULTS_PORT": [...]}
+// Format: {"RESULTS_EXPLOIT": [...], "RESULTS_SHELLCODE": [...]}
 func parseSearchSploitOutput(output string) []recon.ReconFinding {
 	type sploitEntry struct {
 		Title string `json:"Title"`
 		Path  string `json:"Path"`
 		Code  string `json:"Code"`
 	}
-	type sploitResponse struct {
-		ResultsSearch []sploitEntry `json:"RESULTS_SEARCH"`
-		ResultsPort   []sploitEntry `json:"RESULTS_PORT"`
+	var resp struct {
+		Exploits   []sploitEntry `json:"RESULTS_EXPLOIT"`
+		Shellcodes []sploitEntry `json:"RESULTS_SHELLCODE"`
+		// Names this program looked for before; harmless to keep reading.
+		Search []sploitEntry `json:"RESULTS_SEARCH"`
+		Port   []sploitEntry `json:"RESULTS_PORT"`
 	}
-
 	// The JSON from searchsploit can have leading non-JSON lines.
 	// Find the first '{' and parse from there.
 	idx := strings.Index(output, "{")
@@ -86,13 +89,12 @@ func parseSearchSploitOutput(output string) []recon.ReconFinding {
 	}
 	jsonPart := output[idx:]
 
-	var resp sploitResponse
 	if err := json.Unmarshal([]byte(jsonPart), &resp); err != nil {
 		return nil
 	}
 
 	var findings []recon.ReconFinding
-	for _, e := range resp.ResultsSearch {
+	for _, e := range slices.Concat(resp.Exploits, resp.Shellcodes, resp.Search, resp.Port) {
 		findings = append(findings, recon.ReconFinding{
 			Type:       "vulnerability",
 			Source:     recon.SourceSearchSploit,
@@ -100,14 +102,5 @@ func parseSearchSploitOutput(output string) []recon.ReconFinding {
 			ExploitRef: e.Path,
 		})
 	}
-	for _, e := range resp.ResultsPort {
-		findings = append(findings, recon.ReconFinding{
-			Type:       "vulnerability",
-			Source:     recon.SourceSearchSploit,
-			Title:      e.Title,
-			ExploitRef: e.Path,
-		})
-	}
-
 	return findings
 }

@@ -483,3 +483,15 @@ func TestEngine_ProgressNeverBlocksRuns(t *testing.T) {
 		}
 	}
 }
+
+func TestNormalizeURLKeepsMeaning(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://a.test/x?b=1%262&a=x%20y": "https://a.test/x?a=x+y&b=1%262",
+		"https://a.test/a%2Fb/":            "https://a.test/a%2Fb",
+		"a.test/go?to=http://b.test/":      "http://a.test/go?to=http%3A%2F%2Fb.test%2F",
+	} {
+		if got := NormalizeURL(in); got != want {
+			t.Errorf("NormalizeURL(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

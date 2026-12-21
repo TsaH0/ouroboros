@@ -41,19 +41,19 @@ func (p *Proxy) relayWebSocket(in *inbound, client net.Conn, clientR *bufio.Read
 	target := in.targetURL()
 	reqMsg := &model.Message{
 		Method: r.Method, URL: target.String(), HTTPVersion: formatHTTPVersion(r.ProtoMajor, r.ProtoMinor),
-		Headers: cloneHeaders(r.Header), Raw: append([]byte(nil), in.rawHead...),
+		Headers: in.headers(target), Raw: append([]byte(nil), in.rawHead...),
 	}
 	if len(reqMsg.Raw) == 0 {
 		reqMsg.Raw = nil
 	}
 	flow := &model.Flow{
-		ID: NewID(), StartTime: start, ClientAddr: in.clientAddr, Scheme: in.scheme, Host: in.host,
+		ID: NewID(), StartTime: start, ClientAddr: in.clientAddr, Scheme: in.scheme, Host: target.Host,
 		Request: reqMsg, State: model.FlowPending, Source: model.SourceProxy, Protocol: model.ProtoWebSocket, TLS: in.tls,
 	}
 	if p.scope != nil {
 		flow.ScopeStatus = p.scope.Status(target)
 	}
-	p.publish(msg.FlowStarted{Flow: flow})
+	p.publish(msg.FlowStarted{Flow: flow.Snapshot()})
 
 	outReq, err := http.NewRequestWithContext(context.Background(), http.MethodGet, target.String(), nil)
 	if err != nil {
@@ -61,8 +61,7 @@ func (p *Proxy) relayWebSocket(in *inbound, client net.Conn, clientR *bufio.Read
 		writeRawError(client, http.StatusBadGateway, "bad websocket target")
 		return
 	}
-	copyHeaders(outReq.Header, r.Header)
-	removeHopHeaders(outReq.Header)
+	upstreamHeaders(outReq, in.headers(target))
 	outReq.Header.Del("Sec-WebSocket-Extensions")
 	outReq.Header.Set("Connection", "Upgrade")
 	outReq.Header.Set("Upgrade", "websocket")
@@ -78,13 +77,24 @@ func (p *Proxy) relayWebSocket(in *inbound, client net.Conn, clientR *bufio.Read
 	upstream, ok := resp.Body.(io.ReadWriteCloser)
 	if resp.StatusCode != http.StatusSwitchingProtocols || !ok {
 		// The server refused the upgrade: pass its answer on unchanged.
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, p.bodyLimit()))
-		resp.Body.Close()
-		flow.Response.Body = body
+		defer resp.Body.Close()
+		head, truncated, err := readBodyPrefix(resp.Body, p.bodyLimit())
+		if err != nil {
+			p.failFlow(flow, err.Error())
+			writeRawError(client, http.StatusBadGateway, "failed to read upstream response")
+			return
+		}
+		flow.Response.Body = captured(head, truncated, p.bodyLimit())
+		length := int64(len(head))
+		if truncated {
+			flow.AddTag(model.TagResponseTruncated)
+			length = resp.ContentLength
+		}
 		flow.State = model.FlowCompleted
 		p.finalizeFlow(flow)
-		bw := bufio.NewWriter(client)
-		_ = (&h1Sink{bw: bw, method: r.Method}).writeResponse(resp.StatusCode, resp.Header, strings.NewReader(string(body)), int64(len(body)))
+		removeHopHeaders(resp.Header)
+		_ = (&h1Sink{bw: bufio.NewWriter(client), method: r.Method}).writeResponse(&reply{
+			status: resp.StatusCode, header: resp.Header, body: forwardBody(head, truncated, resp.Body), length: length})
 		return
 	}
 	defer upstream.Close()

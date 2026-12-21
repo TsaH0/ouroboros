@@ -132,6 +132,9 @@ func (m ReconModel) Update(mgs tea.Msg) (ReconModel, tea.Cmd) {
 				m.tab = (m.tab + 1) % 5
 				m.refreshViewport()
 				return m, nil
+			case key.Matches(v, m.keymap.run): // ask for the next target
+				m.summary, m.err = nil, nil
+				return m, textinput.Blink
 			case key.Matches(v, m.keymap.prevTab):
 				if m.tab == 0 {
 					m.tab = 4
@@ -167,7 +170,7 @@ func (m ReconModel) Update(mgs tea.Msg) (ReconModel, tea.Cmd) {
 			return m, nil
 		}
 		switch {
-		case key.Matches(v, m.keymap.back):
+		case v.String() == "esc": // "q" is a letter here
 			return m, func() tea.Msg { return backToListMsg{} }
 		case key.Matches(v, m.keymap.run):
 			target := strings.TrimSpace(m.target.Value())
@@ -176,6 +179,9 @@ func (m ReconModel) Update(mgs tea.Msg) (ReconModel, tea.Cmd) {
 			}
 			if m.scopeSvc != nil {
 				u := &url.URL{Scheme: "https", Host: target}
+				if full, err := url.Parse(target); err == nil && full.Host != "" {
+					u = full
+				}
 				if st := m.scopeSvc.Status(u); st != model.ScopeInScope {
 					m.scopeBlocked = true
 					return m, nil
@@ -194,13 +200,19 @@ func (m ReconModel) Update(mgs tea.Msg) (ReconModel, tea.Cmd) {
 		m.target, ticmd = m.target.Update(mgs)
 		cmds = append(cmds, ticmd)
 
+	case tea.PasteMsg:
+		if m.summary == nil && !m.loading && !m.scopeBlocked {
+			var cmd tea.Cmd
+			m.target, cmd = m.target.Update(mgs)
+			return m, cmd
+		}
+		return m, nil
+
 	case reconResultMsg:
 		m.loading = false
 		m.err = v.err
 		m.summary = v.summary
-		if m.summary == nil {
-			m.viewport.SetContent(fmt.Sprintf("Recon failed: %v\n\nPress q to go back.", v.err))
-		} else {
+		if m.summary != nil {
 			m.tab = reconTabSummary
 			m.refreshViewport()
 		}
@@ -251,7 +263,7 @@ func (m ReconModel) View() tea.View {
 		if m.progress != nil {
 			progTxt = fmt.Sprintf("%s: %s", m.progress.Provider, m.progress.Status)
 			if m.progress.Error != nil {
-				progTxt += " - " + m.progress.Error.Error()
+				progTxt += " - " + sanitizeForTUI(m.progress.Error.Error())
 			}
 		}
 		body = m.spinner.View() + " " + progTxt
@@ -259,19 +271,25 @@ func (m ReconModel) View() tea.View {
 		body = lipgloss.NewStyle().Foreground(lipgloss.Color("196")).Bold(true).Render("OUT OF SCOPE — press Y to run anyway, N to cancel")
 	case m.summary == nil:
 		input := lipgloss.NewStyle().Margin(1, 0).Render("Target: " + m.target.View())
-		body = lipgloss.JoinVertical(lipgloss.Left, input, "\nenter: run recon  q: back")
+		body = lipgloss.JoinVertical(lipgloss.Left, input, "\nenter: run recon  esc: back")
+		if m.err != nil {
+			body += "\n\n" + stErr.Render("Recon failed: "+sanitizeForTUI(m.err.Error()))
+		}
 	default:
 		body = m.viewport.View()
 	}
 
 	footer := lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Render(
-		"enter: run  tab/shift+tab: tabs  q: back  (AI via skills/ouroboros-advisor)")
+		"enter: new target  tab/shift+tab: tabs  q: back")
 
 	sections := []string{header}
 	if tabBar != "" {
 		sections = append(sections, tabBar)
 	}
-	sections = append(sections, body, footer)
+	sections = append(sections, body)
+	if m.summary != nil {
+		sections = append(sections, footer)
+	}
 
 	return tea.View{Content: lipgloss.JoinVertical(lipgloss.Left, sections...), AltScreen: true}
 }
@@ -303,15 +321,15 @@ func renderReconSummary(s *recon.ReconSummary, runErr error) string {
 		b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("196")).
 			Render("Recon could not collect results"))
 		b.WriteString("\n")
-		b.WriteString(runErr.Error())
+		b.WriteString(sanitizeForTUI(runErr.Error()))
 		b.WriteString("\n\n")
 	}
-	b.WriteString(fmt.Sprintf("Target:       %s\n", s.Target))
+	b.WriteString(fmt.Sprintf("Target:       %s\n", sanitizeForTUI(s.Target)))
 	b.WriteString(fmt.Sprintf("Hosts:        %d\n", s.HostCount()))
 	b.WriteString(fmt.Sprintf("Endpoints:    %d (%d interesting)\n", s.EndpointCount(), len(s.InterestingEndpoints())))
 	b.WriteString(fmt.Sprintf("Technologies: %d\n", s.TechCount()))
 	b.WriteString(fmt.Sprintf("Vulns:        %d\n", s.VulnCount()))
-	b.WriteString(fmt.Sprintf("Created:      %s\n", s.CreatedAt.Format("2006-01-02 15:04:05")))
+	b.WriteString(fmt.Sprintf("Created:      %s\n", s.CreatedAt.Local().Format("2006-01-02 15:04:05")))
 
 	if len(s.Providers) > 0 {
 		b.WriteString("\n")
@@ -320,7 +338,7 @@ func renderReconSummary(s *recon.ReconSummary, runErr error) string {
 		for _, provider := range s.Providers {
 			b.WriteString(fmt.Sprintf("  [%s] %s — %d findings", provider.Status, provider.Name, provider.Findings))
 			if provider.Error != "" {
-				b.WriteString(": " + provider.Error)
+				b.WriteString(": " + sanitizeForTUI(provider.Error))
 			}
 			b.WriteString("\n")
 		}
@@ -330,17 +348,13 @@ func renderReconSummary(s *recon.ReconSummary, runErr error) string {
 		b.WriteString("\n")
 		b.WriteString(lipgloss.NewStyle().Bold(true).Render("Top Interesting Endpoints"))
 		b.WriteString("\n\n")
-		sorted := s.SortedEndpoints()
-		max := 20
-		if len(sorted) < max {
-			max = len(sorted)
+		const shown = 20
+		top := s.SortedEndpoints()[:min(shown, len(interesting))]
+		for _, e := range top {
+			b.WriteString(fmt.Sprintf("  [%s] %s\n", e.Category, sanitizeForTUI(e.URL)))
 		}
-		for i := 0; i < max; i++ {
-			e := sorted[i]
-			b.WriteString(fmt.Sprintf("  [%s] %s\n", e.Category, e.URL))
-		}
-		if len(sorted) > max {
-			b.WriteString(fmt.Sprintf("  ... and %d more\n", len(sorted)-max))
+		if n := len(interesting) - len(top); n > 0 {
+			b.WriteString(fmt.Sprintf("  ... and %d more\n", n))
 		}
 	}
 	return b.String()
@@ -369,7 +383,7 @@ func renderReconHosts(s *recon.ReconSummary, sc scope.Service) string {
 		for i, src := range h.Sources {
 			srcs[i] = string(src)
 		}
-		b.WriteString(fmt.Sprintf("  [%s] %s  [%s]\n", badge, h.Hostname, strings.Join(srcs, ", ")))
+		b.WriteString(fmt.Sprintf("  [%s] %s  [%s]\n", badge, sanitizeForTUI(h.Hostname), strings.Join(srcs, ", ")))
 	}
 	return b.String()
 }
@@ -384,7 +398,7 @@ func renderReconEndpoints(s *recon.ReconSummary) string {
 		return b.String()
 	}
 	for _, e := range sorted {
-		b.WriteString(fmt.Sprintf("  [%s] %s\n", e.Category, e.URL))
+		b.WriteString(fmt.Sprintf("  [%s] %s\n", e.Category, sanitizeForTUI(e.URL)))
 	}
 	return b.String()
 }
@@ -402,7 +416,7 @@ func renderReconTech(s *recon.ReconSummary) string {
 		if ver == "" {
 			ver = "?"
 		}
-		b.WriteString(fmt.Sprintf("  %s %s  (host: %s, src: %s)\n", t.Name, ver, t.Host, t.Source))
+		b.WriteString(fmt.Sprintf("  %s %s  (host: %s, src: %s)\n", sanitizeForTUI(t.Name), sanitizeForTUI(ver), sanitizeForTUI(t.Host), t.Source))
 	}
 	return b.String()
 }
@@ -420,9 +434,9 @@ func renderReconVulns(s *recon.ReconSummary) string {
 		if cve == "" {
 			cve = "N/A"
 		}
-		b.WriteString(fmt.Sprintf("  %s: %s\n", cve, v.Title))
+		b.WriteString(fmt.Sprintf("  %s: %s\n", sanitizeForTUI(cve), sanitizeForTUI(v.Title)))
 		if v.ExploitRef != "" {
-			b.WriteString(fmt.Sprintf("    exploit: %s\n", v.ExploitRef))
+			b.WriteString(fmt.Sprintf("    exploit: %s\n", sanitizeForTUI(v.ExploitRef)))
 		}
 	}
 	return b.String()

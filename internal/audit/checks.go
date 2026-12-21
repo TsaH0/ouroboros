@@ -2,11 +2,16 @@ package audit
 
 import (
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 
+	"golang.org/x/net/publicsuffix"
+
+	"github.com/TsaH0/ouroboros/internal/httpenc"
 	"github.com/TsaH0/ouroboros/internal/model"
 )
 
@@ -105,12 +110,25 @@ func checkCookies(f *model.Flow) []model.Finding {
 		}
 		out = append(out, model.Finding{
 			CheckID: "cookie-flags:" + c.Name, Title: "Cookie " + c.Name + " without " + strings.Join(weak, ", "),
-			Severity: sev, Confidence: model.ConfidenceCertain, Evidence: "Set-Cookie: " + truncate(raw, 200),
+			Severity: sev, Confidence: model.ConfidenceCertain, Evidence: "Set-Cookie: " + truncate(RedactCookie(raw), 200),
 			Detail:      "Cookies missing Secure can leak over cleartext; missing HttpOnly exposes them to script; missing SameSite weakens CSRF defences.",
 			Remediation: "Set Secure, HttpOnly (for session cookies) and SameSite=Lax or Strict.",
 		})
 	}
 	return out
+}
+
+// RedactCookie removes the value from a Set-Cookie header, keeping the name
+// and attributes.
+func RedactCookie(raw string) string {
+	name, rest, ok := strings.Cut(raw, "=")
+	if !ok {
+		return raw
+	}
+	if _, attrs, ok := strings.Cut(rest, ";"); ok {
+		return name + "=…;" + attrs
+	}
+	return name + "=…"
 }
 
 func looksLikeSession(name string) bool {
@@ -155,20 +173,20 @@ func sameSite(origin, host string) bool {
 	if err != nil {
 		return false
 	}
-	h := host
-	if i := strings.LastIndexByte(h, ':'); i > 0 {
-		h = h[:i]
-	}
-	return registrable(u.Hostname()) == registrable(h)
+	return registrable(u.Hostname()) == registrable((&url.URL{Host: host}).Hostname())
 }
 
-// registrable approximates eTLD+1 with the last two labels.
+// registrable returns the registrable domain (eTLD+1) of a host name, or the
+// host itself for IP addresses and names without one.
 func registrable(h string) string {
-	parts := strings.Split(strings.ToLower(h), ".")
-	if len(parts) <= 2 {
-		return strings.ToLower(h)
+	h = strings.ToLower(strings.TrimSuffix(h, "."))
+	if net.ParseIP(h) != nil {
+		return h
 	}
-	return strings.Join(parts[len(parts)-2:], ".")
+	if d, err := publicsuffix.EffectiveTLDPlusOne(h); err == nil {
+		return d
+	}
+	return h
 }
 
 var secretPatterns = []struct {
@@ -265,6 +283,7 @@ func checkReflection(f *model.Flow) []model.Finding {
 	if len(reflected) == 0 {
 		return nil
 	}
+	slices.Sort(reflected)
 	return []model.Finding{{
 		Title: "Input reflected in HTML response", Severity: model.SeverityInfo, Confidence: model.ConfidenceTentative,
 		Evidence:    "parameters: " + strings.Join(reflected, ", "),
@@ -297,6 +316,7 @@ func checkSensitiveURL(f *model.Flow) []model.Finding {
 	if len(hits) == 0 {
 		return nil
 	}
+	slices.Sort(hits)
 	return []model.Finding{{
 		Title: "Sensitive data in URL", Severity: model.SeverityLow, Confidence: model.ConfidenceFirm,
 		Evidence:    "query parameters: " + strings.Join(hits, ", "),
@@ -368,5 +388,5 @@ func truncate(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	return s[:n] + "…"
+	return string(httpenc.TrimPartialRune([]byte(s[:n]))) + "…"
 }

@@ -69,7 +69,7 @@ func (m *InterceptModel) Title() string   { return "Intercept" }
 func (m *InterceptModel) Init() tea.Cmd   { return nil }
 func (m *InterceptModel) IsEditing() bool { return false }
 func (m *InterceptModel) HelpText() string {
-	return "enter: edit  f: forward  d: drop  C: clear all  q: back"
+	return "enter: edit  f: forward  d: drop  C: drop all  q: back"
 }
 func (m *InterceptModel) Focus() {}
 func (m *InterceptModel) Blur()  {}

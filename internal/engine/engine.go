@@ -8,8 +8,10 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"sync"
 
 	"github.com/TsaH0/ouroboros/internal/audit"
@@ -74,6 +76,7 @@ type Engine struct {
 	logf      func(format string, args ...any)
 	mu        sync.Mutex
 	stops     []func()
+	saved     proxy.Options // as persisted, without command-line overrides
 	closeOnce sync.Once
 }
 
@@ -90,7 +93,6 @@ func New(ctx context.Context, st store.Store, cfg Config) (*Engine, error) {
 		Sitemap:      sitemap.New(),
 		Logger:       logger.New(logger.DefaultCapacity),
 		MatchReplace: matchreplace.New(),
-		Sessions:     session.New(nil),
 		Ext:          ext.NewHost(),
 	}
 	e.Scope = scope.NewManager(st)
@@ -116,10 +118,14 @@ func New(ctx context.Context, st store.Store, cfg Config) (*Engine, error) {
 			e.Proxy.SetCA(ca)
 		}
 	}
+	// Every tool leaves through the same upstream proxy as proxied traffic.
+	e.Sessions = session.New(session.NewClient(e.Proxy.UpstreamFor))
 	e.Repeater = repeater.NewHTTPService(e.Scope)
+	e.Repeater.SetUpstreamProxy(e.Proxy.UpstreamFor, e.Proxy.DialTunnel)
 	e.Repeater.SetRecorder(e.RecordFlow)
 	e.Repeater.SetSessionHandler(e.Sessions)
 	e.Audit = audit.New(st, e.Bus)
+	e.Audit.SetLogf(logf)
 
 	if cfg.ExtensionsDir != "" {
 		e.ExtErrors = e.Ext.LoadDir(cfg.ExtensionsDir)
@@ -153,6 +159,7 @@ func (e *Engine) loadSettings(ctx context.Context, logf func(string, ...any)) {
 			logf("warning: ignoring invalid saved proxy options")
 		}
 	}
+	e.saved = e.Proxy.Options()
 	ao := AuditOptions{Enabled: true, InScopeOnly: true}
 	if s, _ := e.Store.GetSetting(ctx, KeyAudit); s != "" {
 		_ = json.Unmarshal([]byte(s), &ao)
@@ -179,14 +186,19 @@ func (e *Engine) seed(ctx context.Context) {
 			e.Logger.Add(f)
 		}
 	}
-	if fs, err := e.Store.ListFindings(ctx, store.FindingFilter{Limit: 5000}); err == nil {
-		for _, f := range fs {
-			e.Sitemap.AddIssue(f.URL)
-		}
-	}
+	e.seedIssues(ctx)
 	if runs, err := e.Store.ListRecon(ctx); err == nil {
 		for _, r := range runs {
 			e.addDiscovered(r)
+		}
+	}
+}
+
+// seedIssues counts the stored findings in the sitemap.
+func (e *Engine) seedIssues(ctx context.Context) {
+	if fs, err := e.Store.ListFindings(ctx, store.FindingFilter{Limit: 5000}); err == nil {
+		for _, f := range fs {
+			e.Sitemap.AddIssue(f.URL)
 		}
 	}
 }
@@ -284,12 +296,29 @@ func (e *Engine) SetSessionRules(ctx context.Context, rules []session.Rule) erro
 	return e.Store.SaveSetting(ctx, KeySessions, s)
 }
 
-// SetProxyOptions validates, applies and persists proxy options.
+// SetProxyOptions validates and applies proxy options and persists those that
+// changed. The others may come from the command line, which only holds for
+// this run.
 func (e *Engine) SetProxyOptions(ctx context.Context, o proxy.Options) error {
+	before := e.Proxy.Options()
 	if err := e.Proxy.SetOptions(o); err != nil {
 		return err
 	}
-	b, _ := json.Marshal(o)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if o.EnableHTTP2 != before.EnableHTTP2 {
+		e.saved.EnableHTTP2 = o.EnableHTTP2
+	}
+	if o.UpstreamProxy != before.UpstreamProxy {
+		e.saved.UpstreamProxy = o.UpstreamProxy
+	}
+	if !slices.Equal(o.PassThrough, before.PassThrough) {
+		e.saved.PassThrough = o.PassThrough
+	}
+	b, err := json.Marshal(e.saved)
+	if err != nil {
+		return err
+	}
 	return e.Store.SaveSetting(ctx, KeyProxyOptions, string(b))
 }
 
@@ -306,14 +335,17 @@ func (e *Engine) AuditOptions() AuditOptions {
 	return AuditOptions{Enabled: e.Audit.Enabled(), InScopeOnly: e.Audit.InScopeOnly()}
 }
 
-// ClearHistory deletes stored flows and resets the in-memory views.
+// ClearHistory deletes stored flows and resets the in-memory views. Findings
+// are kept, so they are counted again.
 func (e *Engine) ClearHistory(ctx context.Context) error {
-	if err := e.Store.ClearFlows(ctx); err != nil {
+	err := e.Store.ClearFlows(ctx)
+	if err != nil && !errors.Is(err, store.ErrNotCompacted) {
 		return err
 	}
 	e.Sitemap.Clear()
 	e.Logger.Clear()
-	return nil
+	e.seedIssues(ctx)
+	return err
 }
 
 // RunExtensionAction runs an extension's palette action on a flow.

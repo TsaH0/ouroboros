@@ -20,6 +20,7 @@ type Log struct {
 	next  int
 	full  bool
 	total uint64
+	gen   uint64
 }
 
 func New(capacity int) *Log {
@@ -42,10 +43,18 @@ func (l *Log) Add(f *model.Flow) {
 		l.full = true
 	}
 	l.total++
+	l.gen++
 	l.mu.Unlock()
 }
 
-// Total is the number of entries ever added (a cheap change counter).
+// Generation changes whenever the log does.
+func (l *Log) Generation() uint64 {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.gen
+}
+
+// Total is the number of entries added since the log was last cleared.
 func (l *Log) Total() uint64 {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
@@ -91,6 +100,7 @@ func (l *Log) Clear() {
 	for i := range l.buf {
 		l.buf[i] = model.FlowSummary{}
 	}
-	l.next, l.full = 0, false
+	l.next, l.full, l.total = 0, false, 0
+	l.gen++
 	l.mu.Unlock()
 }

@@ -18,7 +18,7 @@ type Pane struct {
 
 // Render returns the pane's content with a border and title.
 func (p *Pane) Render() string {
-	content := p.View.View()
+	content := strings.ReplaceAll(p.View.View(), "\t", "    ") // a tab has no fixed width
 	innerWidth := p.Width - 2
 	innerHeight := p.Height - 2
 	if innerWidth < 1 {

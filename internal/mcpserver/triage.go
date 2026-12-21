@@ -1,15 +1,17 @@
 package mcpserver
 
 import (
-	"github.com/TsaH0/ouroboros/internal/blob"
-
 	"context"
 	"encoding/json"
 	"fmt"
 	"mime"
+	"net/http"
 	"net/url"
 	"sort"
 	"strings"
+
+	"github.com/TsaH0/ouroboros/internal/blob"
+	"github.com/TsaH0/ouroboros/internal/httpenc"
 )
 
 // Triage categories, in the order they are reported.
@@ -160,7 +162,8 @@ func (d *DB) scanFlows(ctx context.Context, filter FlowFilter, bodySample int) (
 	if err := filter.apply(&w); err != nil {
 		return nil, false, err
 	}
-	// Bodies are stored compressed, so the sample is cut after decoding.
+	// Bodies are stored compressed, and may have been sent compressed too, so
+	// the sample is cut after decoding.
 	rows, err := db.QueryContext(ctx, `SELECT `+flowSummaryCols+`, COALESCE(req_headers,''), COALESCE(resp_headers,''),
 		COALESCE(b.codec,'none'), b.req_body, CASE WHEN resp_status >= 500 THEN b.resp_body END
 		FROM flows LEFT JOIN flow_bodies b ON b.flow_id = flows.id WHERE `+w.sql()+` ORDER BY start_time DESC LIMIT ?`,
@@ -184,10 +187,12 @@ func (d *DB) scanFlows(ctx context.Context, filter FlowFilter, bodySample int) (
 		if snippet, err = blob.Decode(codec, snippet); err != nil {
 			return nil, false, err
 		}
-		s.bodySample = reqBody[:min(len(reqBody), bodySample)]
-		snippet = snippet[:min(len(snippet), 300)]
 		s.reqHeaders = decodeHeaders(hdr)
 		s.respHeaders = decodeHeaders(respHdr)
+		reqBody = httpenc.Text(s.reqHeaders, reqBody, bodySample)
+		s.bodySample = reqBody[:min(len(reqBody), bodySample)]
+		snippet = httpenc.Text(s.respHeaders, snippet, 300)
+		snippet = snippet[:min(len(snippet), 300)]
 		s.respSnippet = strings.ToValidUTF8(string(snippet), "�")
 		out = append(out, s)
 	}
@@ -352,11 +357,14 @@ func classify(s scannedFlow) map[string]*Finding {
 		for k, vs := range s.respHeaders {
 			if strings.EqualFold(k, "Set-Cookie") {
 				for _, c := range vs {
-					lc := strings.ToLower(c)
-					if !strings.Contains(lc, "httponly") {
+					cookie, err := http.ParseSetCookie(c)
+					if err != nil {
+						continue
+					}
+					if !cookie.HttpOnly {
 						hit(CatSecurityHeaders, "COOKIE_NO_HTTPONLY", "set-cookie")
 					}
-					if strings.HasPrefix(lowerURL, "https://") && !strings.Contains(lc, "secure") {
+					if strings.HasPrefix(lowerURL, "https://") && !cookie.Secure {
 						hit(CatSecurityHeaders, "COOKIE_NO_SECURE", "set-cookie")
 					}
 				}

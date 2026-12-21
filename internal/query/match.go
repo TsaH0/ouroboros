@@ -2,7 +2,6 @@ package query
 
 import (
 	"bytes"
-	"path"
 	"strings"
 
 	"github.com/TsaH0/ouroboros/internal/model"
@@ -84,7 +83,7 @@ func (t Term) match(f *model.Flow, s *model.FlowSummary) bool {
 		}
 		return false
 	}
-	body := func(m *model.Message) bool { return m != nil && contains(m.Body) }
+	body := func(m *model.Message) bool { return m != nil && contains(m.DecodedBody()) }
 	switch t.Field {
 	case "":
 		return globOrContains(s.URL, t.Value) || globOrContains(s.Host, t.Value) ||
@@ -156,9 +155,9 @@ func (t Term) matchMeta(s *model.FlowSummary) bool {
 		if i := strings.IndexByte(p, '?'); i >= 0 {
 			p = p[:i]
 		}
-		ext := strings.TrimPrefix(strings.ToLower(path.Ext(p)), ".")
+		p = strings.ToLower(p)
 		for _, v := range splitList(t.Value) {
-			if strings.EqualFold(strings.TrimPrefix(v, "."), ext) {
+			if strings.HasSuffix(p, "."+strings.ToLower(strings.TrimPrefix(v, "."))) {
 				return true
 			}
 		}

@@ -29,12 +29,17 @@ type decoderView struct {
 	pick    textinput.Model
 	pickIdx int
 	result  []codec.Step
+	guesses map[string]string // shown while no transform is chosen
 	err     error
+
+	// The widget cannot hold every byte (tabs, control characters), so the
+	// loaded input is used until its text is edited.
+	loaded []byte
+	shown  string
 }
 
 func newDecoderView(id string) *decoderView {
-	in := textarea.New()
-	in.Placeholder = "paste or type input (i to edit, esc when done)"
+	in := newTextarea("paste or type input (i to edit, esc when done)")
 	in.ShowLineNumbers = false
 	p := textinput.New()
 	p.Prompt = "transform: "
@@ -47,7 +52,7 @@ func (v *decoderView) HelpText() string {
 		return "esc: done editing"
 	}
 	if v.picking {
-		return "type to filter  j/k or ↑/↓: select  enter: add  esc: cancel"
+		return "type to filter  ↑/↓: select  enter: add  esc: cancel"
 	}
 	return "i: edit input  a: add transform  x: remove last  c: clear chain  y: copy output"
 }
@@ -57,11 +62,24 @@ func (v *decoderView) OwnsKey(k string) bool { return k == "i" }
 // SetInput replaces the input (Send-To Decoder).
 func (v *decoderView) SetInput(b []byte) {
 	v.input.SetValue(string(b))
+	v.loaded, v.shown = b, v.input.Value()
 	v.run()
 }
 
+func (v *decoderView) data() []byte {
+	if text := v.input.Value(); v.loaded == nil || text != v.shown {
+		return []byte(text)
+	}
+	return v.loaded
+}
+
 func (v *decoderView) run() {
-	v.result, v.err = codec.Chain([]byte(v.input.Value()), v.steps...)
+	in := v.data()
+	v.result, v.err = codec.Chain(in, v.steps...)
+	v.guesses = nil
+	if len(v.steps) == 0 && len(in) > 0 {
+		v.guesses = codec.Smart(string(in))
+	}
 }
 
 func (v *decoderView) matches() []string {
@@ -161,7 +179,7 @@ func (v *decoderView) Update(m tea.Msg) (workspace.View, tea.Cmd) {
 
 func (v *decoderView) output() []byte {
 	if len(v.result) == 0 {
-		return []byte(v.input.Value())
+		return v.data()
 	}
 	return v.result[len(v.result)-1].Output
 }
@@ -185,7 +203,7 @@ func (v *decoderView) View() string {
 	if v.editing {
 		b.WriteString(v.input.View() + "\n")
 	} else {
-		b.WriteString(showBytes([]byte(v.input.Value()), max(2, v.height/5)) + "\n")
+		b.WriteString(showBytes(v.data(), max(2, v.height/5)) + "\n")
 	}
 	if v.picking {
 		b.WriteString(v.pick.View() + "\n")
@@ -210,12 +228,10 @@ func (v *decoderView) View() string {
 	if v.err != nil && len(v.result) == 0 {
 		b.WriteString(stErr.Render(v.err.Error()) + "\n")
 	}
-	if len(v.steps) == 0 && v.input.Value() != "" {
-		if guesses := codec.Smart(v.input.Value()); len(guesses) > 0 {
-			b.WriteString(stMuted.Render("── smart decode") + "\n")
-			for _, k := range sortedKeys(guesses) {
-				b.WriteString(stHeader.Render(k+": ") + showBytes([]byte(guesses[k]), 4) + "\n")
-			}
+	if len(v.guesses) > 0 {
+		b.WriteString(stMuted.Render("── smart decode") + "\n")
+		for _, k := range sortedKeys(v.guesses) {
+			b.WriteString(stHeader.Render(k+": ") + showBytes([]byte(v.guesses[k]), 4) + "\n")
 		}
 	}
 	return b.String()
@@ -230,6 +246,7 @@ type comparerView struct {
 	aName, bName string
 	mode         int // 0 lines, 1 words, 2 bytes
 	scroll       int
+	diff         *diff.Result // of a and b in this mode; nil = not computed yet
 }
 
 var comparerModes = []string{"lines", "words", "bytes"}
@@ -255,7 +272,7 @@ func (v *comparerView) Set(slot int, name string, data []byte) {
 	} else {
 		v.b, v.bName = data, name
 	}
-	v.scroll = 0
+	v.scroll, v.diff = 0, nil
 }
 
 func (v *comparerView) Update(m tea.Msg) (workspace.View, tea.Cmd) {
@@ -263,10 +280,13 @@ func (v *comparerView) Update(m tea.Msg) (workspace.View, tea.Cmd) {
 		switch e.String() {
 		case "m":
 			v.mode = (v.mode + 1) % len(comparerModes)
+			v.diff = nil
 		case "w":
 			v.a, v.b, v.aName, v.bName = v.b, v.a, v.bName, v.aName
+			v.diff = nil
 		case "c":
 			v.a, v.b, v.aName, v.bName = nil, nil, "", ""
+			v.diff = nil
 		case "j", "down":
 			v.scroll++
 		case "k", "up":
@@ -300,7 +320,11 @@ func (v *comparerView) View() string {
 	if v.a == nil || v.b == nil {
 		return head + "\n\n" + stMuted.Render("Send two requests or responses here with ^s (Send-To → Comparer).")
 	}
-	r := v.result()
+	if v.diff == nil {
+		r := v.result()
+		v.diff = &r
+	}
+	r := *v.diff
 	summary := fmt.Sprintf("+%d −%d", r.Added, r.Removed)
 	if r.Identical {
 		summary = stOK.Render("identical")
@@ -360,14 +384,23 @@ type sequencerView struct {
 	count   int
 	err     error
 	scroll  int
+	run     int  // number of the latest analysis
+	loading bool // reading the history
+}
+
+// sequencerTokensMsg carries the tokens found in the history.
+type sequencerTokensMsg struct {
+	viewID string
+	run    int
+	tokens []string
+	err    error
 }
 
 func newSequencerView(st store.Store, id string) *sequencerView {
 	in := textinput.New()
 	in.Prompt = "source: "
 	in.Placeholder = "cookie:SESSIONID | header:X-Token | regex:token=(\\w+)"
-	ta := textarea.New()
-	ta.Placeholder = "one token per line"
+	ta := newTextarea("one token per line")
 	ta.ShowLineNumbers = false
 	return &sequencerView{toolBase: toolBase{id: id}, st: st, src: in, manual: ta}
 }
@@ -407,38 +440,58 @@ func (v *sequencerView) source() (*sequencer.Source, error) {
 	return s, s.Compile()
 }
 
-func (v *sequencerView) analyzeHistory() {
-	v.report, v.err, v.scroll = nil, nil, 0
+// analyzeHistory collects the tokens off the UI goroutine: reading thousands
+// of responses takes a while.
+func (v *sequencerView) analyzeHistory() tea.Cmd {
+	v.report, v.err, v.scroll, v.count = nil, nil, 0, 0
+	v.run++
+	v.loading = false
 	src, err := v.source()
 	if err != nil {
 		v.err = err
-		return
+		return nil
 	}
-	page, err := v.st.QueryFlows(bg(), store.FlowQuery{Limit: 5000})
-	if err != nil {
-		v.err = err
-		return
-	}
-	var tokens []string
-	for _, s := range page.Flows {
-		f, err := v.st.GetFlow(bg(), s.ID)
-		if err != nil || f.Response == nil {
-			continue
+	v.loading = true
+	st, res := v.st, sequencerTokensMsg{viewID: v.id, run: v.run}
+	return func() tea.Msg {
+		page, err := st.QueryFlows(bg(), store.FlowQuery{Limit: 5000})
+		if err != nil {
+			res.err = err
+			return res
 		}
-		if t := src.Extract(f.Response); t != "" {
-			tokens = append(tokens, t)
+		for _, s := range page.Flows {
+			f, err := st.GetFlow(bg(), s.ID)
+			if err != nil {
+				res.err = err
+				return res
+			}
+			if f == nil || f.Response == nil {
+				continue // deleted meanwhile, or never answered
+			}
+			if t := src.Extract(f.Response); t != "" {
+				res.tokens = append(res.tokens, t)
+			}
 		}
+		return res
 	}
-	v.analyze(tokens)
 }
 
 func (v *sequencerView) analyze(tokens []string) {
+	v.scroll = 0
 	v.count = len(tokens)
 	v.report, v.err = sequencer.Analyze(tokens)
 }
 
 func (v *sequencerView) Update(m tea.Msg) (workspace.View, tea.Cmd) {
 	switch e := m.(type) {
+	case sequencerTokensMsg:
+		if e.viewID != v.id || e.run != v.run {
+			return v, nil // another view's, or superseded
+		}
+		v.loading = false
+		if v.err = e.err; e.err == nil {
+			v.analyze(e.tokens)
+		}
 	case tea.PasteMsg:
 		var cmd tea.Cmd
 		if v.pasting {
@@ -463,6 +516,8 @@ func (v *sequencerView) Update(m tea.Msg) (workspace.View, tea.Cmd) {
 						tokens = append(tokens, l)
 					}
 				}
+				v.run++ // a running history search is no longer wanted
+				v.loading = false
 				v.analyze(tokens)
 			default:
 				var cmd tea.Cmd
@@ -477,7 +532,7 @@ func (v *sequencerView) Update(m tea.Msg) (workspace.View, tea.Cmd) {
 				v.editing = false
 				v.src.Blur()
 				if k == "enter" {
-					v.analyzeHistory()
+					return v, v.analyzeHistory()
 				}
 			default:
 				var cmd tea.Cmd
@@ -491,7 +546,7 @@ func (v *sequencerView) Update(m tea.Msg) (workspace.View, tea.Cmd) {
 			v.editing = true
 			return v, v.src.Focus()
 		case "enter":
-			v.analyzeHistory()
+			return v, v.analyzeHistory()
 		case "p":
 			v.pasting = true
 			v.manual.SetWidth(max(20, v.width-2))
@@ -511,8 +566,11 @@ func (v *sequencerView) View() string {
 	if v.pasting {
 		return head + "\n" + v.manual.View()
 	}
+	if v.loading {
+		return head + "\n\n" + stMuted.Render("Reading captured responses…")
+	}
 	if v.err != nil {
-		return head + "\n\n" + stErr.Render(v.err.Error()) + stMuted.Render(fmt.Sprintf("\n(%d tokens found; need at least %d)", v.count, sequencer.MinSample))
+		return head + "\n\n" + stErr.Render(sanitizeForTUI(v.err.Error())) + stMuted.Render(fmt.Sprintf("\n(%d tokens found; need at least %d)", v.count, sequencer.MinSample))
 	}
 	if v.report == nil {
 		return head + "\n\n" + stMuted.Render("Set a source and press enter to analyse every matching token in history,\nor press p to paste tokens.")

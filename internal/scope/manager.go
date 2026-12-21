@@ -3,8 +3,10 @@ package scope
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/url"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -127,6 +129,14 @@ func (m *Manager) CreatePreset(ctx context.Context, name string) (Preset, error)
 	if name == "" {
 		return Preset{}, fmt.Errorf("preset name is required")
 	}
+	if strings.EqualFold(name, "Global") {
+		return Preset{}, fmt.Errorf("%q is the name of the scope without a preset", name)
+	}
+	for _, p := range m.ListPresets() {
+		if strings.EqualFold(p.Name, name) {
+			return Preset{}, fmt.Errorf("a preset named %q already exists", p.Name)
+		}
+	}
 	now := time.Now()
 	p := Preset{
 		ID:        ulid.MustNewDefault(now).String(),
@@ -148,10 +158,15 @@ func (m *Manager) CreatePreset(ctx context.Context, name string) (Preset, error)
 // DeletePreset removes a preset and all its rules, switches to global if it was active.
 func (m *Manager) DeletePreset(ctx context.Context, id string) error {
 	if m.presetStore != nil {
-		// Delete rules belonging to this preset first.
-		rules, _ := m.presetStore.LoadScopeRulesForPreset(ctx, id)
+		// Rules left behind would silently count in the global scope.
+		rules, err := m.presetStore.LoadScopeRulesForPreset(ctx, id)
+		if err != nil {
+			return fmt.Errorf("load the preset's rules: %w", err)
+		}
 		for _, r := range rules {
-			_ = m.store.DeleteScopeRule(ctx, r.ID)
+			if err := m.store.DeleteScopeRule(ctx, r.ID); err != nil {
+				return fmt.Errorf("delete the preset's rules: %w", err)
+			}
 		}
 		if err := m.presetStore.DeleteScopePreset(ctx, id); err != nil {
 			return fmt.Errorf("delete preset: %w", err)
@@ -168,9 +183,12 @@ func (m *Manager) DeletePreset(ctx context.Context, id string) error {
 	wasActive := m.activePresetID == id
 	if wasActive {
 		m.activePresetID = ""
-		m.rules = nil
 	}
+	m.rules = slices.DeleteFunc(m.rules, func(r Rule) bool { return r.PresetID == id })
 	m.mu.Unlock()
+	if wasActive {
+		return m.loadRules(ctx, "")
+	}
 	return m.rebuild()
 }
 
@@ -325,6 +343,9 @@ func (m *Manager) Status(u *url.URL) model.ScopeStatus {
 
 // HostStatus returns the scope status for a bare hostname.
 func (m *Manager) HostStatus(host string) model.ScopeStatus {
+	if strings.Contains(host, ":") && net.ParseIP(host) != nil {
+		host = "[" + host + "]" // IPv6 addresses are bracketed in URLs
+	}
 	u := &url.URL{Scheme: "https", Host: host, Path: "/"}
 	return m.Status(u)
 }

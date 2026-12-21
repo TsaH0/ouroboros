@@ -78,6 +78,9 @@ func NewResponseMatcher(rules []ResponseRule) *ResponseMatcher {
 	return &ResponseMatcher{rules: rules}
 }
 
+// Active reports whether there are any rules, so that something may be paused.
+func (m *ResponseMatcher) Active() bool { return m != nil && len(m.rules) > 0 }
+
 func (m *ResponseMatcher) EvaluateResponse(flow *model.Flow) bool {
 	if flow == nil || flow.Request == nil || flow.Response == nil {
 		return false

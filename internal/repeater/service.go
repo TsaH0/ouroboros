@@ -6,9 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -40,11 +40,12 @@ type Service interface {
 
 // HTTPService is the concrete implementation using net/http.
 type HTTPService struct {
-	client       *http.Client
-	noRedirect   *http.Client
+	client       *http.Client // HTTP/1.1
+	h2           *http.Client
 	scope        scope.Service
 	maxRespBytes int64
-	h2           *http.Client
+	upstream     atomic.Pointer[ProxyFunc]
+	dialer       atomic.Pointer[DialFunc]
 	recorder     atomic.Pointer[Recorder]
 	sessions     atomic.Pointer[session.Handler]
 }
@@ -52,31 +53,108 @@ type HTTPService struct {
 // NewHTTPService creates a new HTTPService with an optional scope checker.
 // If sc is nil, scope enforcement is disabled.
 func NewHTTPService(sc scope.Service) *HTTPService {
-	tr := &http.Transport{
+	s := &HTTPService{scope: sc, maxRespBytes: DefaultMaxResponseBytes}
+	s.client = &http.Client{Transport: s.newTransport(false), Timeout: 30 * time.Second}
+	s.h2 = &http.Client{Transport: s.newTransport(true), Timeout: 30 * time.Second}
+	return s
+}
+
+// newTransport returns a transport that speaks HTTP/1.1, or HTTP/2 where the
+// server offers it, and leaves responses as they were sent.
+func (s *HTTPService) newTransport(h2 bool) *http.Transport {
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	protocols.SetHTTP2(h2)
+	return &http.Transport{
+		Proxy:                 s.upstreamProxy,
+		Protocols:             protocols,
+		DisableCompression:    true,
 		MaxIdleConns:          50,
 		MaxIdleConnsPerHost:   10,
 		IdleConnTimeout:       60 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 30 * time.Second,
 	}
-	return &HTTPService{
-		client: &http.Client{
-			Transport: tr,
-			Timeout:   30 * time.Second,
-		},
-		noRedirect: &http.Client{
-			Transport: tr,
-			Timeout:   30 * time.Second,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
-		scope:        sc,
-		maxRespBytes: DefaultMaxResponseBytes,
-		h2: &http.Client{
-			Transport: &http.Transport{ForceAttemptHTTP2: true, TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 30 * time.Second},
-			Timeout:   30 * time.Second,
-		},
+}
+
+// ProxyFunc selects the proxy for a request, as http.Transport.Proxy does.
+type ProxyFunc func(*http.Request) (*url.URL, error)
+
+// SetUpstreamProxy routes every send through the proxy f selects. dial opens
+// the raw connections of SendRaw the same way; nil dials directly.
+func (s *HTTPService) SetUpstreamProxy(f ProxyFunc, dial DialFunc) {
+	s.upstream.Store(&f)
+	if dial != nil {
+		s.dialer.Store(&dial)
+	}
+}
+
+// DialFunc opens a TCP connection to addr.
+type DialFunc func(ctx context.Context, addr string) (net.Conn, error)
+
+func (s *HTTPService) dial(ctx context.Context, addr string) (net.Conn, error) {
+	if d := s.dialer.Load(); d != nil {
+		return (*d)(ctx, addr)
+	}
+	return (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, "tcp", addr)
+}
+
+func (s *HTTPService) upstreamProxy(r *http.Request) (*url.URL, error) {
+	if f := s.upstream.Load(); f != nil {
+		return (*f)(r)
+	}
+	return nil, nil
+}
+
+// maxRedirects is where a redirect chain is taken for a loop.
+const maxRedirects = 10
+
+// do sends req. Redirects are followed only when asked to, and unless override
+// is set only while they stay in scope; the response is then the redirect
+// itself and note says why it was not followed.
+func (s *HTTPService) do(req *http.Request, http2, follow, override bool) (resp *http.Response, note string, err error) {
+	client := *s.client
+	if http2 {
+		client = *s.h2
+		for _, h := range []string{"Connection", "Keep-Alive", "Upgrade"} {
+			req.Header.Del(h) // not allowed in HTTP/2
+		}
+	}
+	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+		switch {
+		case !follow:
+			return http.ErrUseLastResponse
+		case len(via) >= maxRedirects:
+			note = fmt.Sprintf("stopped after %d redirects", maxRedirects)
+			return http.ErrUseLastResponse
+		case !override && s.scope != nil && s.scope.Status(next.URL) != model.ScopeInScope:
+			note = "redirect not followed, out of scope: " + next.URL.String()
+			return http.ErrUseLastResponse
+		}
+		return nil
+	}
+	resp, err = client.Do(req)
+	return resp, note, err
+}
+
+// setHeaders copies the headers as written onto req. Those meant for a proxy
+// are left out: they were captured on the way to this one and may hold its
+// credentials.
+func setHeaders(req *http.Request, headers map[string][]string) {
+	req.Header["User-Agent"] = []string{""} // keeps net/http from adding its own
+	for k, vals := range headers {
+		switch http.CanonicalHeaderKey(k) {
+		case "Host":
+			if len(vals) > 0 && vals[0] != "" {
+				req.Host = vals[0]
+			}
+		case "Content-Length": // net/http computes it from the edited body
+		case "Proxy-Connection", "Proxy-Authorization":
+		case "User-Agent":
+			req.Header["User-Agent"] = append([]string(nil), vals...)
+		default:
+			req.Header[k] = append([]string(nil), vals...)
+		}
 	}
 }
 
@@ -92,14 +170,14 @@ func (s *HTTPService) Replay(ctx context.Context, flow *model.Flow, edits Edits)
 			}
 		}
 	}
-	return s.replay(ctx, flow, edits)
+	return s.replay(ctx, flow, edits, false)
 }
 
 func (s *HTTPService) ReplayOverride(ctx context.Context, flow *model.Flow, edits Edits) (*model.Message, error) {
-	return s.replay(ctx, flow, edits)
+	return s.replay(ctx, flow, edits, true)
 }
 
-func (s *HTTPService) replay(ctx context.Context, flow *model.Flow, edits Edits) (*model.Message, error) {
+func (s *HTTPService) replay(ctx context.Context, flow *model.Flow, edits Edits, override bool) (*model.Message, error) {
 	method := edits.Method
 	if method == "" && flow != nil && flow.Request != nil {
 		method = flow.Request.Method
@@ -126,28 +204,12 @@ func (s *HTTPService) replay(ctx context.Context, flow *model.Flow, edits Edits)
 	if srcHeaders == nil && flow != nil && flow.Request != nil {
 		srcHeaders = flow.Request.Headers
 	}
-	for k, vals := range srcHeaders {
-		if strings.EqualFold(k, "Host") {
-			if len(vals) > 0 && vals[0] != "" {
-				req.Host = vals[0]
-			}
-			continue
-		}
-		if strings.EqualFold(k, "Content-Length") {
-			// Let net/http compute the exact length of the edited body.
-			continue
-		}
-		req.Header[k] = append([]string(nil), vals...)
-	}
+	setHeaders(req, srcHeaders)
 	if len(body) > 0 {
 		req.ContentLength = int64(len(body))
 	}
 
-	client := s.noRedirect
-	if edits.FollowRedirects || client == nil {
-		client = s.client
-	}
-	resp, err := client.Do(req)
+	resp, _, err := s.do(req, false, edits.FollowRedirects, override)
 	if err != nil {
 		return nil, fmt.Errorf("send request: %w", err)
 	}

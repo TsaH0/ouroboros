@@ -3,6 +3,7 @@ package tui
 import (
 	"bytes"
 	"compress/gzip"
+	"runtime"
 	"sort"
 	"strings"
 	"testing"
@@ -320,14 +321,13 @@ func TestGzipPreviewIsBounded(t *testing.T) {
 	}
 	zw.Close()
 
-	dec, err := tryGzip(buf.Bytes())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(dec) > 1<<20 {
-		t.Fatalf("decompressed %d bytes to render a preview; must stop early", len(dec))
-	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
 	out := renderBody(buf.Bytes(), map[string][]string{"Content-Encoding": {"gzip"}}, "Response Body", previewBody)
+	runtime.ReadMemStats(&after)
+	if n := after.TotalAlloc - before.TotalAlloc; n > 32<<20 {
+		t.Fatalf("allocated %d MiB to render a preview; decompression must stop early", n>>20)
+	}
 	if !strings.Contains(out, "truncated") {
 		t.Fatalf("a capped decompression should say it was truncated:\n%.300s", out)
 	}

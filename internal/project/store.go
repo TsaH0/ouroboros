@@ -2,6 +2,7 @@ package project
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -50,8 +51,17 @@ func (s *Store) Save(name string, rules []scope.Rule) error {
 	if err != nil {
 		return fmt.Errorf("marshal rules: %w", err)
 	}
-	path := s.path(name)
-	if err := os.WriteFile(path, data, 0600); err != nil {
+	// Replace the file in one step: a full disk must not destroy the old one.
+	tmp, err := os.CreateTemp(s.dir, ".tmp-*") // private: 0600
+	if err != nil {
+		return fmt.Errorf("write project file: %w", err)
+	}
+	defer os.Remove(tmp.Name()) // fails harmlessly once renamed
+	_, werr := tmp.Write(data)
+	if err := errors.Join(werr, tmp.Close()); err != nil {
+		return fmt.Errorf("write project file: %w", err)
+	}
+	if err := os.Rename(tmp.Name(), s.path(name)); err != nil {
 		return fmt.Errorf("write project file: %w", err)
 	}
 	return nil

@@ -2,6 +2,8 @@ package tui
 
 import (
 	"fmt"
+	"maps"
+	"strings"
 	"time"
 
 	"charm.land/bubbles/v2/key"
@@ -9,6 +11,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
+	"github.com/TsaH0/ouroboros/internal/httpenc"
 	"github.com/TsaH0/ouroboros/internal/model"
 	"github.com/TsaH0/ouroboros/internal/repeater"
 )
@@ -58,6 +61,9 @@ func NewRepeaterModel(flow *model.Flow, width, height int) RepeaterModel {
 	var req *model.Message
 	if flow != nil {
 		req = flow.Request
+		if flow.State != model.FlowIntercepted { // a paused request is forwarded as it is
+			req = withReadableEncodings(req)
+		}
 	}
 	respView := viewport.New(viewport.WithWidth(max(20, width/2-4)), viewport.WithHeight(max(5, height-6)))
 	respView.SoftWrap = true
@@ -85,6 +91,22 @@ func NewRepeaterModel(flow *model.Flow, width, height int) RepeaterModel {
 		},
 	}
 	return m
+}
+
+// withReadableEncodings returns req asking only for encodings that can be
+// decoded here, as the proxy does. req itself is left alone.
+func withReadableEncodings(req *model.Message) *model.Message {
+	if req == nil {
+		return nil
+	}
+	out := *req
+	out.Headers = maps.Clone(req.Headers)
+	for name, values := range out.Headers {
+		if strings.EqualFold(name, "Accept-Encoding") {
+			out.Headers[name] = []string{httpenc.FilterAccept(strings.Join(values, ", "))}
+		}
+	}
+	return &out
 }
 
 func (m RepeaterModel) Init() tea.Cmd {
@@ -132,8 +154,7 @@ func (m RepeaterModel) Update(mgs tea.Msg) (RepeaterModel, tea.Cmd) {
 				m.blur()
 				return m, nil
 			case key.Matches(v, m.keymap.sendEdit):
-				m.sending = true
-				return m, m.sendCmd()
+				return m.send()
 			case key.Matches(v, m.keymap.fieldNext):
 				m.focusIdx = (m.focusIdx + 1) % fieldCount
 				m.focusField()
@@ -182,8 +203,7 @@ func (m RepeaterModel) Update(mgs tea.Msg) (RepeaterModel, tea.Cmd) {
 				m.statusNote = copyCurlNote(buildCurlFromParts(e.Method, e.URL, scheme, host, e.Headers, e.Body))
 				return m, nil
 			case key.Matches(v, m.keymap.send):
-				m.sending = true
-				return m, m.sendCmd()
+				return m.send()
 			}
 		}
 	}
@@ -199,8 +219,13 @@ func (m RepeaterModel) Update(mgs tea.Msg) (RepeaterModel, tea.Cmd) {
 	return m, nil
 }
 
-func (m RepeaterModel) sendCmd() tea.Cmd {
-	return m.sendCmdWith(false)
+// send starts a send, one at a time.
+func (m RepeaterModel) send() (RepeaterModel, tea.Cmd) {
+	if m.sending {
+		return m, nil
+	}
+	m.sending = true
+	return m, m.sendCmdWith(false)
 }
 
 // sendCmdWith builds the send command; override skips the scope check.

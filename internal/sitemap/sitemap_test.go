@@ -70,3 +70,13 @@ func TestBadInputIgnored(t *testing.T) {
 		t.Fatal("should be empty")
 	}
 }
+
+func TestDefaultPortIsTheSameHost(t *testing.T) {
+	tr := New()
+	tr.AddFlow(flow("1", "GET", "https://a.test/x", 200, "", ""))
+	tr.AddDiscovered("https://a.test:443/y")
+	tr.AddDiscovered("https://a.test:8443/z")
+	if rows := tr.Flatten(nil, ""); len(rows) != 2 {
+		t.Errorf("hosts: %+v", rows)
+	}
+}

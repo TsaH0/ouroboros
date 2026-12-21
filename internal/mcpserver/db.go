@@ -10,6 +10,8 @@ import (
 	"sync"
 
 	_ "modernc.org/sqlite"
+
+	"github.com/TsaH0/ouroboros/internal/store"
 )
 
 // Bounds applied to every tool so a single call cannot flood the model's
@@ -76,7 +78,7 @@ func (d *DB) conn() (*sql.DB, error) {
 	// query_only rejects every write at the SQL layer. We deliberately do not
 	// use mode=ro: a read-only connection cannot create the WAL shared-memory
 	// file, which breaks reads while the proxy holds the database open.
-	dsn := "file:" + d.path + "?_pragma=query_only(1)&_pragma=busy_timeout(5000)"
+	dsn := store.FileURI(d.path) + "?_pragma=query_only(1)&_pragma=busy_timeout(5000)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open database: %w", err)

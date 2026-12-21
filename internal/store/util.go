@@ -4,6 +4,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/TsaH0/ouroboros/internal/httpenc"
 	"github.com/TsaH0/ouroboros/internal/model"
 )
 
@@ -14,7 +15,8 @@ func containsFold(s, sub string) bool {
 // ftsMaxBody bounds the body text indexed per message.
 const ftsMaxBody = 256 << 10
 
-// ftsText renders a message's headers and textual body for the FTS index.
+// ftsText renders a message's headers and textual body, decompressed, for the
+// FTS index.
 // Binary bodies are not indexed.
 func ftsText(m *model.Message) string {
 	if m == nil {
@@ -29,13 +31,9 @@ func ftsText(m *model.Message) string {
 			b.WriteByte('\n')
 		}
 	}
-	body := m.Body
+	body := httpenc.Text(m.Headers, m.Body, ftsMaxBody+1)
 	if len(body) > ftsMaxBody {
-		body = body[:ftsMaxBody]
-		// Do not cut a UTF-8 sequence in half.
-		for len(body) > 0 && !utf8.Valid(body[len(body)-min(len(body), 3):]) {
-			body = body[:len(body)-1]
-		}
+		body = httpenc.TrimPartialRune(body[:ftsMaxBody])
 	}
 	if utf8.Valid(body) {
 		b.Write(body)

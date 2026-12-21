@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/TsaH0/ouroboros/internal/model"
+	"github.com/TsaH0/ouroboros/internal/msg"
 	"github.com/TsaH0/ouroboros/internal/scope"
 	"github.com/TsaH0/ouroboros/internal/store"
 	"github.com/TsaH0/ouroboros/internal/workspace"
@@ -95,8 +96,12 @@ func TestScopeSpaceKeyTogglesRule(t *testing.T) {
 	}
 	app := NewAppModel(st, nil, sc)
 	app.Update(appKey("9"))
-	if _, cmd := app.Update(appKey("space")); cmd != nil {
-		t.Fatal("space toggle should not return a command")
+	_, cmd := app.Update(appKey("space"))
+	if cmd == nil {
+		t.Fatal("space toggle should tell the other views")
+	}
+	if m, ok := cmd().(msg.ScopePresetChangedMsg); !ok || m.PresetName != "Global" {
+		t.Fatalf("space toggle sent %#v", m)
 	}
 	rules := sc.Rules()
 	if len(rules) != 1 || rules[0].Enabled {

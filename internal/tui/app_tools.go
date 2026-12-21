@@ -32,7 +32,12 @@ func (m *AppModel) openTarget() (*targetView, tea.Cmd) {
 }
 
 func (m *AppModel) openRepeaterTabs() (*repeaterTabsView, tea.Cmd) {
-	v, cmd := m.focusOrOpen(is[*repeaterTabsView], func() workspace.View { return newRepeaterTabsView(m.nextViewID("repeater-tabs")) })
+	v, cmd := m.focusOrOpen(is[*repeaterTabsView], func() workspace.View {
+		if m.repeaterTabs == nil {
+			m.repeaterTabs = newRepeaterTabsView(m.nextViewID("repeater-tabs"))
+		}
+		return m.repeaterTabs
+	})
 	return v.(*repeaterTabsView), cmd
 }
 
@@ -142,13 +147,15 @@ func (m *AppModel) sendToComparer(slot int, f *model.Flow, request bool) tea.Cmd
 	name := f.Request.Method + " " + compactPath(f.Request.URL)
 	var data []byte
 	if request {
-		data = f.Request.WireBytes(true)
+		m, _ := f.Request.Decoded()
+		data = m.WireBytes(true)
 		name = "request " + name
 	} else {
 		if f.Response == nil {
 			return toast("Flow has no response")
 		}
-		data = f.Response.WireBytes(false)
+		m, _ := f.Response.Decoded()
+		data = m.WireBytes(false)
 		name = fmt.Sprintf("response %d %s", f.Response.StatusCode, name)
 	}
 	cv.Set(slot, name, data)
@@ -160,7 +167,7 @@ func (m *AppModel) sendToDecoder(msgPart *model.Message) tea.Cmd {
 		return toast("Nothing to decode")
 	}
 	dv, cmd := m.openDecoder()
-	dv.SetInput(msgPart.Body)
+	dv.SetInput(msgPart.DecodedBody())
 	return cmd
 }
 
@@ -257,8 +264,13 @@ func (m *AppModel) handleEditorKey() tea.Cmd {
 	return m.editFlowInEditor(f, editTargetNewTab)
 }
 
-// editPausedResponse opens a paused response in $EDITOR. The proxy never
-// pauses a response it captured only partly, so the body is complete.
+// editPausedResponse opens a paused response in $EDITOR, decompressed when
+// possible. The proxy never pauses a response it captured only partly, so the
+// body is complete.
 func (m *AppModel) editPausedResponse(f *model.Flow) tea.Cmd {
-	return openInEditor(f.Response.WireBytes(false), editTargetResponse, f)
+	resp, complete := f.Response.Decoded()
+	if !complete {
+		resp = f.Response
+	}
+	return openInEditor(resp.WireBytes(false), editTargetResponse, f)
 }

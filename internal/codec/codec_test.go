@@ -88,3 +88,20 @@ func TestSmart(t *testing.T) {
 		t.Fatal("url guess")
 	}
 }
+
+func TestUnicodeEscapesRoundTrip(t *testing.T) {
+	for _, s := range []string{"é 😀", "line\nbreak\ttab", `say "hi"`, `C:\temp`, "日本"} {
+		steps, err := Chain([]byte(s), "unicode-escape", "unicode-unescape")
+		if err != nil || string(steps[1].Output) != s {
+			t.Errorf("%q → %v, %v", s, steps, err)
+		}
+	}
+	for in, want := range map[string]string{
+		`\ud83d\ude00`: "😀", `\u003cb\u003e`: "<b>", `\x41\/\"`: `A/"`, `\ud83d!`: "\uFFFD!", `100\% \u12`: `100\% \u12`, "a\nb": "a\nb",
+	} {
+		steps, err := Chain([]byte(in), "unicode-unescape")
+		if err != nil || string(steps[0].Output) != want {
+			t.Errorf("unescape %q = %v, %v; want %q", in, steps, err, want)
+		}
+	}
+}

@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"regexp"
 
 	tea "charm.land/bubbletea/v2"
@@ -115,6 +116,9 @@ func (m *AppModel) release(flowID string, forward bool) {
 func (m *AppModel) forwardEdited(v forwardEditedMsg) error {
 	if m.proxy == nil {
 		return nil
+	}
+	if !m.proxy.IsInterceptPending(v.flow.ID) {
+		return errors.New("it is no longer paused (timed out, or the client went away)")
 	}
 	paused := v.flow
 	if m.interceptModel != nil {

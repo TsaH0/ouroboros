@@ -1,6 +1,6 @@
 // Package bus is the engine's in-process publish/subscribe event bus.
 //
-// Producers (the proxy, Repeater, Intruder, the audit engine) publish typed
+// Producers (the proxy, Repeater, the audit engine) publish typed
 // event values from internal/msg; consumers (the TUI bridge, the sitemap, the
 // passive scanner, the logger, the headless runner) subscribe. Publish never
 // blocks: each subscriber owns a bounded queue, and an event that does not fit

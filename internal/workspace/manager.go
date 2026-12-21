@@ -341,13 +341,7 @@ func (m *Manager) Update(msg tea.Msg) tea.Cmd {
 			target.View = updated
 			return cmd
 		}
-		focused := m.FocusedPane()
-		if focused != nil {
-			updated, cmd := focused.View.Update(msg)
-			focused.View = updated
-			return cmd
-		}
-		return nil
+		return m.updateFocused(msg)
 	default:
 		// Dispatch to all panes (flows, preset changes, ticks, etc.).
 		return m.dispatchToAll(msg)
@@ -355,6 +349,12 @@ func (m *Manager) Update(msg tea.Msg) tea.Cmd {
 }
 
 func (m *Manager) handleKeyPress(v tea.KeyPressMsg) tea.Cmd {
+	// A view taking text input gets every key: ctrl+h is backspace in many
+	// terminals, and ctrl+w and ctrl+k delete text.
+	if p := m.FocusedPane(); p != nil && p.View.IsEditing() && !m.waitingForWindow {
+		return m.updateFocused(v)
+	}
+
 	// Ctrl+w prefix handling.
 	if m.waitingForWindow {
 		m.waitingForWindow = false
@@ -406,14 +406,17 @@ func (m *Manager) handleKeyPress(v tea.KeyPressMsg) tea.Cmd {
 		return nil
 	}
 
-	// Route to focused pane.
-	focused := m.FocusedPane()
-	if focused != nil {
-		updated, cmd := focused.View.Update(v)
-		focused.View = updated
-		return cmd
+	return m.updateFocused(v)
+}
+
+func (m *Manager) updateFocused(msg tea.Msg) tea.Cmd {
+	p := m.FocusedPane()
+	if p == nil {
+		return nil
 	}
-	return nil
+	updated, cmd := p.View.Update(msg)
+	p.View = updated
+	return cmd
 }
 
 func (m *Manager) dispatchToAll(msg tea.Msg) tea.Cmd {

@@ -3,7 +3,9 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"strings"
 
+	"github.com/TsaH0/ouroboros/internal/audit"
 	"github.com/TsaH0/ouroboros/internal/model"
 )
 
@@ -60,6 +62,9 @@ func (d *DB) Findings(ctx context.Context, minSeverity, host, status string, inc
 		if err := rows.Scan(&f.ID, &f.CheckID, &f.Title, &f.Severity, &f.Confidence, &f.Host, &f.URL, &ids,
 			&f.Evidence, &f.Detail, &f.Remediation, &f.Source, &f.Status, &f.Notes, &f.CreatedAt); err != nil {
 			return nil, err
+		}
+		if raw, ok := strings.CutPrefix(f.Evidence, "Set-Cookie: "); ok {
+			f.Evidence = "Set-Cookie: " + audit.RedactCookie(raw) // older versions stored the value
 		}
 		_ = json.Unmarshal([]byte(ids), &f.FlowIDs)
 		if f.FlowIDs == nil {

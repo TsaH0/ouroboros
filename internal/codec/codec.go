@@ -22,6 +22,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf16"
 	"unicode/utf8"
 )
 
@@ -61,7 +62,7 @@ func init() {
 	reg("base64url-encode", "URL-safe Base64 without padding", func(b []byte) ([]byte, error) { return []byte(base64.RawURLEncoding.EncodeToString(b)), nil })
 	reg("hex-encode", "Lower-case hex", func(b []byte) ([]byte, error) { return []byte(hex.EncodeToString(b)), nil })
 	reg("hex-decode", "Hex (spaces, colons and 0x ignored)", func(b []byte) ([]byte, error) {
-		s := strings.NewReplacer(" ", "", ":", "", "\n", "", "0x", "").Replace(string(b))
+		s := strings.NewReplacer(" ", "", ":", "", "\n", "", "\r", "", "\t", "", "0x", "", "0X", "").Replace(string(b))
 		return hex.DecodeString(s)
 	})
 	reg("octal-encode", "Backslash octal escapes", func(b []byte) ([]byte, error) {
@@ -75,21 +76,20 @@ func init() {
 	reg("unicode-escape", "\\uXXXX escapes for non-ASCII", func(b []byte) ([]byte, error) {
 		var sb strings.Builder
 		for _, r := range string(b) {
-			if r < 0x80 && r >= 0x20 {
+			if r == '\\' {
+				sb.WriteString(`\\`) // or the decoder could not tell it from an escape
+			} else if r < 0x80 && r >= 0x20 {
 				sb.WriteRune(r)
 			} else if r <= 0xFFFF {
 				fmt.Fprintf(&sb, "\\u%04x", r)
 			} else {
-				r1, r2 := utf16Surrogates(r)
+				r1, r2 := utf16.EncodeRune(r)
 				fmt.Fprintf(&sb, "\\u%04x\\u%04x", r1, r2)
 			}
 		}
 		return []byte(sb.String()), nil
 	})
-	reg("unicode-unescape", "Decode \\uXXXX / \\xXX escapes", func(b []byte) ([]byte, error) {
-		s, err := strconv.Unquote(`"` + strings.ReplaceAll(string(b), `"`, `\"`) + `"`)
-		return []byte(s), err
-	})
+	reg("unicode-unescape", "Decode \\uXXXX / \\xXX and JSON escapes", unescapeUnicode)
 	reg("gzip-compress", "gzip", func(b []byte) ([]byte, error) {
 		var buf bytes.Buffer
 		w := gzip.NewWriter(&buf)
@@ -129,9 +129,49 @@ func init() {
 	})
 }
 
-func utf16Surrogates(r rune) (rune, rune) {
-	r -= 0x10000
-	return 0xD800 + (r>>10)&0x3FF, 0xDC00 + r&0x3FF
+// unescapeUnicode decodes \uXXXX (also as surrogate pairs), \xXX and the
+// one-letter escapes of JSON and JavaScript. Anything else stays as it is.
+func unescapeUnicode(b []byte) ([]byte, error) {
+	hexAt := func(i, n int) (rune, bool) {
+		if i+n > len(b) {
+			return 0, false
+		}
+		v, err := strconv.ParseUint(string(b[i:i+n]), 16, 32)
+		return rune(v), err == nil
+	}
+	simple := map[byte]byte{'n': '\n', 'r': '\r', 't': '\t', 'b': '\b', 'f': '\f', 'v': '\v', '\\': '\\', '/': '/', '"': '"', '\'': '\''}
+	out := make([]byte, 0, len(b))
+	for i := 0; i < len(b); {
+		if b[i] != '\\' || i+1 == len(b) {
+			out = append(out, b[i])
+			i++
+			continue
+		}
+		if c, ok := simple[b[i+1]]; ok {
+			out = append(out, c)
+			i += 2
+			continue
+		}
+		if r, ok := hexAt(i+2, 4); ok && b[i+1] == 'u' {
+			i += 6
+			if utf16.IsSurrogate(r) && i+1 < len(b) && b[i] == '\\' && b[i+1] == 'u' {
+				if low, ok := hexAt(i+2, 4); ok && utf16.DecodeRune(r, low) != utf8.RuneError {
+					r = utf16.DecodeRune(r, low)
+					i += 6
+				}
+			}
+			out = utf8.AppendRune(out, r)
+			continue
+		}
+		if r, ok := hexAt(i+2, 2); ok && b[i+1] == 'x' {
+			out = append(out, byte(r))
+			i += 4
+			continue
+		}
+		out = append(out, b[i])
+		i++
+	}
+	return out, nil
 }
 
 func hashHex(f func([]byte) []byte) func([]byte) ([]byte, error) {

@@ -9,10 +9,13 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
+	"github.com/TsaH0/ouroboros/internal/httpenc"
 	"github.com/TsaH0/ouroboros/internal/model"
 	"github.com/TsaH0/ouroboros/internal/msg"
 	"github.com/TsaH0/ouroboros/internal/scope"
@@ -28,28 +31,72 @@ type inbound struct {
 	tls        *model.TLSInfo
 	rawHead    []byte // exact request line + headers, when the transport kept them
 	clientAddr string
+	// onClientGone, when set, calls its argument once the client disconnects.
+	// It takes over reading the connection, which cannot be reused after.
+	// Transports whose ctx already ends on disconnect leave it nil.
+	onClientGone func(func())
+}
+
+// reply is an answer to the client.
+type reply struct {
+	status int
+	header http.Header
+	body   io.Reader
+	length int64 // exact body length, or -1 when unknown
+	// live marks an open-ended stream: every piece is delivered as it arrives.
+	live bool
+	// trailer returns the trailers; it is called after body reached its end.
+	// Transports that must announce trailers up front also call it before.
+	trailer func() http.Header
+}
+
+func (r *reply) trailers() http.Header {
+	if r.trailer == nil {
+		return nil
+	}
+	return r.trailer()
 }
 
 // sink writes the proxy's answer back to the client.
 type sink interface {
-	// writeResponse sends status, headers and body. length is the exact body
-	// length, or -1 when unknown (the body is streamed).
-	writeResponse(status int, h http.Header, body io.Reader, length int64) error
+	writeResponse(r *reply) error
 	writeError(status int, text string)
 }
 
 // writerSink answers through an http.ResponseWriter (plain HTTP and h2).
 type writerSink struct{ w http.ResponseWriter }
 
-func (s writerSink) writeResponse(status int, h http.Header, body io.Reader, length int64) error {
+func (s writerSink) writeResponse(r *reply) error {
 	dst := s.w.Header()
-	copyHeaders(dst, h)
-	if length >= 0 {
-		dst.Set("Content-Length", strconv.FormatInt(length, 10))
+	copyHeaders(dst, r.header)
+	if r.length >= 0 {
+		dst.Set("Content-Length", strconv.FormatInt(r.length, 10))
 	}
-	s.w.WriteHeader(status)
-	_, err := io.Copy(s.w, body)
-	return err
+	s.w.WriteHeader(r.status)
+	var w io.Writer = s.w
+	if f, ok := s.w.(http.Flusher); ok && r.live {
+		f.Flush()
+		w = flushWriter{w: s.w, f: f}
+	}
+	if _, err := io.Copy(w, r.body); err != nil {
+		return err
+	}
+	for k, v := range r.trailers() {
+		dst[http.TrailerPrefix+k] = v
+	}
+	return nil
+}
+
+// flushWriter passes every write on immediately.
+type flushWriter struct {
+	w io.Writer
+	f http.Flusher
+}
+
+func (w flushWriter) Write(p []byte) (int, error) {
+	n, err := w.w.Write(p)
+	w.f.Flush()
+	return n, err
 }
 
 func (s writerSink) writeError(status int, text string) { http.Error(s.w, text, status) }
@@ -60,24 +107,41 @@ type h1Sink struct {
 	method string
 }
 
-func (s *h1Sink) writeResponse(status int, h http.Header, body io.Reader, length int64) error {
+func (s *h1Sink) writeResponse(r *reply) error {
 	resp := &http.Response{
-		StatusCode: status, ProtoMajor: 1, ProtoMinor: 1, Proto: "HTTP/1.1",
-		Header: h, Body: io.NopCloser(body), ContentLength: length,
-		Request: &http.Request{Method: s.method},
+		StatusCode: r.status, ProtoMajor: 1, ProtoMinor: 1, Proto: "HTTP/1.1",
+		Header: r.header, Body: io.NopCloser(r.body), ContentLength: r.length,
+		Request: &http.Request{Method: s.method}, Close: r.live,
 	}
 	resp.Header.Del("Transfer-Encoding")
-	if length >= 0 {
-		resp.Header.Set("Content-Length", strconv.FormatInt(length, 10))
+	if r.length >= 0 {
+		resp.Header.Set("Content-Length", strconv.FormatInt(r.length, 10))
 	} else {
-		// Length unknown and too large to buffer: re-frame as chunked.
+		// Length unknown: re-frame as chunked, the only framing with trailers.
 		resp.Header.Del("Content-Length")
 		resp.TransferEncoding = []string{"chunked"}
+		resp.Trailer = r.trailers()
 	}
-	if err := resp.Write(s.bw); err != nil {
+	var w io.Writer = s.bw
+	if r.live {
+		w = chunkFlusher{s.bw}
+	}
+	if err := resp.Write(w); err != nil {
 		return err
 	}
 	return s.bw.Flush()
+}
+
+// chunkFlusher flushes after the response head and after every chunk, both of
+// which http.Response.Write ends with a separate CRLF write.
+type chunkFlusher struct{ bw *bufio.Writer }
+
+func (w chunkFlusher) Write(p []byte) (int, error) {
+	n, err := w.bw.Write(p)
+	if err == nil && string(p) == "\r\n" {
+		err = w.bw.Flush()
+	}
+	return n, err
 }
 
 func (s *h1Sink) writeError(status int, text string) { writeMITMError(s.bw, status, text) }
@@ -94,16 +158,110 @@ func (in *inbound) targetURL() *url.URL {
 	r := in.req
 	if r.URL.IsAbs() && in.scheme == "http" {
 		u := *r.URL
+		u.Host = trimDefaultPort(u.Scheme, u.Host)
 		return &u
 	}
 	return &url.URL{
-		Scheme:   in.scheme,
-		Host:     in.host,
-		Path:     r.URL.Path,
-		RawPath:  r.URL.RawPath,
-		RawQuery: r.URL.RawQuery,
+		Scheme:     in.scheme,
+		Host:       trimDefaultPort(in.scheme, in.host),
+		Path:       r.URL.Path,
+		RawPath:    r.URL.RawPath,
+		RawQuery:   r.URL.RawQuery,
+		ForceQuery: r.URL.ForceQuery,
 	}
 }
+
+// trimDefaultPort drops the port a client leaves out of the Host header.
+func trimDefaultPort(scheme, host string) string {
+	if scheme == "https" {
+		return strings.TrimSuffix(host, ":443")
+	}
+	return strings.TrimSuffix(host, ":80")
+}
+
+// headers returns a copy of the request headers. The Host header is included
+// only when it says something the URL does not, as with virtual host tests.
+func (in *inbound) headers(target *url.URL) http.Header {
+	h := in.req.Header.Clone()
+	if h == nil {
+		h = http.Header{}
+	}
+	if host := in.req.Host; host != "" && !strings.EqualFold(trimDefaultPort(in.scheme, host), target.Host) {
+		h.Set("Host", host)
+	}
+	return h
+}
+
+// upstreamHeaders fills the headers of an upstream request from those of the
+// client's, so that the server sees what the client sent and nothing that
+// net/http would add on its own.
+func upstreamHeaders(out *http.Request, h http.Header) {
+	copyHeaders(out.Header, h)
+	trailers := headerHasToken(h, "Te", "trailers")
+	removeHopHeaders(out.Header)
+	if trailers {
+		out.Header.Set("Te", "trailers") // gRPC servers insist on it
+	}
+	out.Header.Del("Expect")
+	if host := h.Get("Host"); host != "" {
+		out.Host = host
+	}
+	out.Header.Del("Host")
+	if _, ok := out.Header["User-Agent"]; !ok {
+		out.Header["User-Agent"] = []string{""} // "" keeps net/http's own out
+	}
+	for i, v := range out.Header["Accept-Encoding"] {
+		out.Header["Accept-Encoding"][i] = httpenc.FilterAccept(v)
+	}
+}
+
+// liveTypes are media types whose bodies are streams that may never end, so
+// they are passed on as they arrive instead of being read first.
+var liveTypes = []string{"text/event-stream", "multipart/x-mixed-replace", "application/grpc",
+	"application/x-ndjson", "application/ndjson", "application/jsonl", "application/stream+json"}
+
+func isLive(h http.Header) bool {
+	mime := model.MIMEOf(h)
+	for _, t := range liveTypes {
+		if mime == t || t == "application/grpc" && strings.HasPrefix(mime, "application/grpc") {
+			return true
+		}
+	}
+	return false
+}
+
+// capture keeps the first limit bytes that pass through it.
+type capture struct {
+	r         io.Reader
+	limit     int64
+	buf       bytes.Buffer
+	truncated bool
+}
+
+func (c *capture) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	keep := min(int64(n), c.limit-int64(c.buf.Len()))
+	c.buf.Write(p[:keep])
+	c.truncated = c.truncated || keep < int64(n)
+	return n, err
+}
+
+// eofReader notes when the body it wraps has been read to its end.
+type eofReader struct {
+	io.Reader
+	done atomic.Bool
+}
+
+func (r *eofReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if errors.Is(err, io.EOF) {
+		r.done.Store(true)
+	}
+	return n, err
+}
+
+// sendable reports whether status can be the final status of a response.
+func sendable(status int) bool { return status >= 200 && status <= 999 }
 
 // bodyless reports whether a response to method with status has no body even
 // when its headers declare a length (HEAD, 1xx, 204, 304).
@@ -134,7 +292,7 @@ func (p *Proxy) exchange(in *inbound, out sink) bool {
 		Method:      r.Method,
 		URL:         target.String(),
 		HTTPVersion: formatHTTPVersion(r.ProtoMajor, r.ProtoMinor),
-		Headers:     cloneHeaders(r.Header),
+		Headers:     in.headers(target),
 		Body:        reqBody,
 	}
 	if in.rawHead != nil {
@@ -145,7 +303,7 @@ func (p *Proxy) exchange(in *inbound, out sink) bool {
 		StartTime:  start,
 		ClientAddr: in.clientAddr,
 		Scheme:     in.scheme,
-		Host:       in.host,
+		Host:       target.Host,
 		Request:    reqMsg,
 		State:      model.FlowPending,
 		Source:     model.SourceProxy,
@@ -156,14 +314,11 @@ func (p *Proxy) exchange(in *inbound, out sink) bool {
 		flow.AddTag(model.TagRequestTruncated)
 	}
 	if p.scope != nil {
-		flow.ScopeStatus = p.scope.Status(&url.URL{Scheme: in.scheme, Host: in.host, Path: target.Path})
+		flow.ScopeStatus = p.scope.Status(target)
 	}
-	p.publish(msg.FlowStarted{Flow: flow})
+	p.publish(msg.FlowStarted{Flow: flow.Snapshot()})
 
-	preq := &Request{Method: r.Method, URL: target, Header: r.Header.Clone(), Body: reqBody, Truncated: reqTruncated}
-	if preq.Header == nil {
-		preq.Header = http.Header{}
-	}
+	preq := &Request{Method: r.Method, URL: target, Header: in.headers(target), Body: reqBody, Truncated: reqTruncated}
 	p.runRequestHooks(in.ctx, flow, preq)
 
 	if p.shouldIntercept(flow) {
@@ -195,14 +350,18 @@ func (p *Proxy) exchange(in *inbound, out sink) bool {
 	// The body may have been edited, so its length comes from the bytes
 	// actually sent, not from the client's original request.
 	var body io.Reader
+	var streamed *eofReader
 	length := int64(len(preq.Body))
 	if preq.Truncated {
-		body = forwardBody(reqHead, true, r.Body)
+		streamed = &eofReader{Reader: r.Body}
+		body = forwardBody(reqHead, true, streamed)
 		length = r.ContentLength // streamed on unchanged (-1 = chunked)
 	} else {
 		body = bytes.NewReader(preq.Body)
 	}
-	outReq, err := http.NewRequestWithContext(in.ctx, preq.Method, preq.URL.String(), body)
+	ctx, cancel := context.WithCancel(in.ctx)
+	defer cancel()
+	outReq, err := http.NewRequestWithContext(ctx, preq.Method, preq.URL.String(), body)
 	if err != nil {
 		p.failFlow(flow, err.Error())
 		out.writeError(http.StatusBadGateway, "failed to create upstream request")
@@ -212,13 +371,7 @@ func (p *Proxy) exchange(in *inbound, out sink) bool {
 	if length == 0 {
 		outReq.Body = http.NoBody
 	}
-	copyHeaders(outReq.Header, preq.Header)
-	removeHopHeaders(outReq.Header)
-	outReq.Header.Del("Expect")
-	if h := preq.Header.Get("Host"); h != "" && in.proto != model.ProtoHTTP2 {
-		outReq.Host = h
-	}
-	outReq.RequestURI = ""
+	upstreamHeaders(outReq, preq.Header)
 
 	rt := p.transport
 	if in.proto == model.ProtoHTTP2 && p.transportH2 != nil {
@@ -231,6 +384,18 @@ func (p *Proxy) exchange(in *inbound, out sink) bool {
 		return false
 	}
 	defer resp.Body.Close()
+	if !sendable(resp.StatusCode) {
+		p.failFlow(flow, fmt.Sprintf("upstream sent status %d", resp.StatusCode))
+		out.writeError(http.StatusBadGateway, "invalid upstream status")
+		return false
+	}
+	if isLive(resp.Header) && !bodyless(preq.Method, resp.StatusCode) {
+		if in.onClientGone != nil {
+			in.onClientGone(cancel)
+		}
+		p.relayLive(in, out, flow, preq, resp)
+		return false
+	}
 
 	respHead, respTruncated, err := readBodyPrefix(resp.Body, limit)
 	if err != nil {
@@ -258,7 +423,7 @@ func (p *Proxy) exchange(in *inbound, out sink) bool {
 		flow.State = model.FlowIntercepted
 		p.saveFlow(flow)
 		dec, reason := waitFor(in.ctx, p, &p.respCh, flow.ID, responseDecision{Action: "drop"},
-			msg.ResponseInterceptionRequired{FlowID: flow.ID, Flow: flow})
+			msg.ResponseInterceptionRequired{FlowID: flow.ID, Flow: flow.Snapshot()})
 		if dec.Action == "drop" {
 			flow.State = model.FlowDropped
 			flow.Error = strings.TrimSpace("response dropped " + reason)
@@ -267,7 +432,7 @@ func (p *Proxy) exchange(in *inbound, out sink) bool {
 			return false
 		}
 		if e := dec.Edited; e != nil {
-			if e.StatusCode != 0 {
+			if sendable(e.StatusCode) {
 				presp.StatusCode = e.StatusCode
 			}
 			if e.Headers != nil {
@@ -290,29 +455,56 @@ func (p *Proxy) exchange(in *inbound, out sink) bool {
 
 	h := presp.Header.Clone()
 	removeHopHeaders(h)
-	var outBody io.Reader
-	outLen := int64(len(presp.Body))
-	switch {
-	case presp.Truncated:
-		outBody = forwardBody(respHead, true, resp.Body)
-		outLen = resp.ContentLength
-	case bodyless(preq.Method, presp.StatusCode) && !bodyEdited:
-		// Keep the declared length (HEAD mirrors GET's Content-Length).
-		outBody = bytes.NewReader(nil)
-		outLen = -2
-	default:
-		outBody = bytes.NewReader(presp.Body)
-	}
-	if outLen == -2 {
-		if err := writeBodyless(out, presp.StatusCode, h); err != nil {
-			return false
+	if bodyless(preq.Method, presp.StatusCode) && !bodyEdited {
+		err = writeBodyless(out, presp.StatusCode, h)
+	} else {
+		rep := &reply{status: presp.StatusCode, header: h, body: bytes.NewReader(presp.Body), length: int64(len(presp.Body)),
+			trailer: func() http.Header { return resp.Trailer }}
+		if presp.Truncated {
+			rep.body, rep.length = forwardBody(respHead, true, resp.Body), resp.ContentLength
+		} else if len(resp.Trailer) > 0 {
+			rep.length = -1
 		}
-		return true
+		p.mustWrite(out, rep)
 	}
-	if err := out.writeResponse(presp.StatusCode, h, outBody, outLen); err != nil {
-		return false
+	// Bytes of an upload nobody read are still on the wire. The transport may
+	// even be reading them, so the connection cannot carry another request.
+	return err == nil && (streamed == nil || streamed.done.Load())
+}
+
+// mustWrite sends r and aborts the client's connection when that fails half
+// way, so that a cut-off body is never mistaken for a complete one.
+func (p *Proxy) mustWrite(out sink, r *reply) {
+	if err := out.writeResponse(r); err != nil {
+		panic(http.ErrAbortHandler)
 	}
-	return true
+}
+
+// relayLive passes an open-ended response on as it arrives and records what
+// was seen once it ends. Hooks see the headers only and it is never held for
+// interception, because its body has no end to wait for.
+func (p *Proxy) relayLive(in *inbound, out sink, flow *model.Flow, preq *Request, resp *http.Response) {
+	flow.Response = &model.Message{
+		StatusCode:  resp.StatusCode,
+		HTTPVersion: formatHTTPVersion(resp.ProtoMajor, resp.ProtoMinor),
+		Headers:     cloneHeaders(resp.Header),
+	}
+	presp := &Response{StatusCode: resp.StatusCode, Header: resp.Header.Clone(), Truncated: true}
+	p.runResponseHooks(in.ctx, flow, preq, presp)
+	h := presp.Header.Clone()
+	removeHopHeaders(h)
+
+	body := &capture{r: resp.Body, limit: p.bodyLimit()}
+	defer func() {
+		flow.Response.Body = body.buf.Bytes()
+		if body.truncated {
+			flow.AddTag(model.TagResponseTruncated)
+		}
+		flow.State = model.FlowCompleted
+		p.finalizeFlow(flow)
+	}()
+	p.mustWrite(out, &reply{status: presp.StatusCode, header: h, body: body, length: resp.ContentLength, live: true,
+		trailer: func() http.Header { return resp.Trailer }})
 }
 
 // writeBodyless sends a response that has no body while keeping its declared
@@ -334,7 +526,7 @@ func writeBodyless(out sink, status int, h http.Header) error {
 		}
 		return s.bw.Flush()
 	}
-	return out.writeResponse(status, h, bytes.NewReader(nil), 0)
+	return out.writeResponse(&reply{status: status, header: h, body: http.NoBody})
 }
 
 // ErrRetarget is returned when an edited URL leaves the authorized scope.
@@ -375,10 +567,7 @@ func (p *Proxy) applyRequestEdits(flow *model.Flow, preq *Request, e *msg.Edited
 		}
 		preq.URL = u
 		flow.Request.URL = u.String()
-		flow.Scheme, flow.Host = u.Scheme, u.Host
-		if p.scope != nil {
-			flow.ScopeStatus = p.scope.Status(u)
-		}
+		p.retarget(flow, u)
 	}
 	if e.Method != "" {
 		preq.Method = e.Method
@@ -397,6 +586,14 @@ func (p *Proxy) applyRequestEdits(flow *model.Flow, preq *Request, e *msg.Edited
 	return nil
 }
 
+// retarget records that flow now goes to u.
+func (p *Proxy) retarget(flow *model.Flow, u *url.URL) {
+	flow.Scheme, flow.Host = u.Scheme, u.Host
+	if p.scope != nil {
+		flow.ScopeStatus = p.scope.Status(u)
+	}
+}
+
 // runRequestHooks applies the request hooks and mirrors any change into the
 // flow record (tagged "modified").
 func (p *Proxy) runRequestHooks(ctx context.Context, flow *model.Flow, preq *Request) {
@@ -408,7 +605,19 @@ func (p *Proxy) runRequestHooks(ctx context.Context, flow *model.Flow, preq *Req
 	fc := &FlowContext{ID: flow.ID, Host: flow.Host, Scheme: flow.Scheme}
 	for _, h := range hooks.Request {
 		snapshot := cloneRequest(preq)
-		if err := safeHook(func() error { return h.OnRequest(ctx, fc, preq) }); err != nil {
+		if err := safeHook(func() error {
+			if err := h.OnRequest(ctx, fc, preq); err != nil || preq.URL == nil {
+				return err
+			}
+			if raw := preq.URL.String(); raw != snapshot.URL.String() {
+				u, err := ResolveEditedURL(p.scope, snapshot.URL, raw)
+				if err != nil {
+					return err
+				}
+				preq.URL = u
+			}
+			return nil
+		}); err != nil {
 			*preq = *snapshot
 			flow.AddTag(model.TagHookError)
 			flow.Notes = strings.TrimSpace(flow.Notes + "\n" + h.Name() + ": " + err.Error())
@@ -428,24 +637,40 @@ func (p *Proxy) runRequestHooks(ctx context.Context, flow *model.Flow, preq *Req
 	flow.Request.Headers = cloneHeaders(preq.Header)
 	flow.Request.Body = preq.Body
 	flow.Request.Raw = nil
-	if preq.URL.Host != "" {
-		flow.Host = preq.URL.Host
-	}
+	p.retarget(flow, preq.URL)
 	flow.AddTag(model.TagModified)
 }
 
+// maxDecodedBody bounds the decompressed body handed to response hooks.
+const maxDecodedBody = 32 << 20
+
 // runResponseHooks applies the response hooks; it reports whether the body
-// changed.
+// changed. Hooks see a compressed body decompressed; it is sent on that way
+// only when a hook changed it.
 func (p *Proxy) runResponseHooks(ctx context.Context, flow *model.Flow, preq *Request, presp *Response) bool {
 	hooks := p.hooks.Load()
 	if hooks == nil || len(hooks.Response) == 0 {
 		return false
 	}
+	wireBody, decoded := presp.Body, false
+	if !presp.Truncated {
+		if b, complete, err := httpenc.Decode(presp.Header, presp.Body, maxDecodedBody); err == nil && complete {
+			presp.Body, decoded = b, true
+		}
+	}
 	before := &Response{StatusCode: presp.StatusCode, Header: presp.Header.Clone(), Body: presp.Body, Truncated: presp.Truncated}
 	fc := &FlowContext{ID: flow.ID, Host: flow.Host, Scheme: flow.Scheme, Request: preq}
 	for _, h := range hooks.Response {
 		snapshot := &Response{StatusCode: presp.StatusCode, Header: presp.Header.Clone(), Body: presp.Body, Truncated: presp.Truncated}
-		if err := safeHook(func() error { return h.OnResponse(ctx, fc, presp) }); err != nil {
+		if err := safeHook(func() error {
+			if err := h.OnResponse(ctx, fc, presp); err != nil {
+				return err
+			}
+			if !sendable(presp.StatusCode) {
+				return fmt.Errorf("invalid response status %d", presp.StatusCode)
+			}
+			return nil
+		}); err != nil {
 			*presp = *snapshot
 			flow.AddTag(model.TagHookError)
 			flow.Notes = strings.TrimSpace(flow.Notes + "\n" + h.Name() + ": " + err.Error())
@@ -453,6 +678,14 @@ func (p *Proxy) runResponseHooks(ctx context.Context, flow *model.Flow, preq *Re
 	}
 	if presp.Truncated {
 		presp.Body = before.Body
+	}
+	if decoded {
+		const ce = "Content-Encoding"
+		if bytes.Equal(before.Body, presp.Body) && slices.Equal(before.Header.Values(ce), presp.Header.Values(ce)) {
+			presp.Body, before.Body = wireBody, wireBody
+		} else {
+			presp.Header.Del(ce)
+		}
 	}
 	if !responseChanged(before, presp) {
 		return false

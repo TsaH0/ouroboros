@@ -255,7 +255,7 @@ func buildAnalysisMessages(flow *model.Flow, priorContext []Message) []Message {
 			}
 		}
 		if len(flow.Request.Body) > 0 {
-			body := truncate(string(flow.Request.Body), 4096)
+			body := truncate(string(flow.Request.DecodedBody()), 4096)
 			b.WriteString(fmt.Sprintf("\nBody:\n%s\n", body))
 		}
 	}
@@ -270,7 +270,7 @@ func buildAnalysisMessages(flow *model.Flow, priorContext []Message) []Message {
 			}
 		}
 		if len(flow.Response.Body) > 0 {
-			body := truncate(string(flow.Response.Body), 4096)
+			body := truncate(string(flow.Response.DecodedBody()), 4096)
 			b.WriteString(fmt.Sprintf("\nBody:\n%s\n", body))
 		}
 	}

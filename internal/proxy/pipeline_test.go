@@ -610,7 +610,7 @@ func TestUpstreamSOCKS5ForHTTPAndTunnels(t *testing.T) {
 	resp.Body.Close()
 
 	// A pass-through CONNECT tunnel (no CA loaded) dials through SOCKS too.
-	conn, err := pxy.dialTunnel(context.Background(), upstream.Listener.Addr().String())
+	conn, err := pxy.DialTunnel(context.Background(), upstream.Listener.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -640,7 +640,7 @@ func TestUpstreamHTTPProxyConnectTunnel(t *testing.T) {
 	if err := pxy.SetOptions(Options{UpstreamProxy: "http://user:pw@" + chainedSrv.Listener.Addr().String()}); err != nil {
 		t.Fatal(err)
 	}
-	conn, err := pxy.dialTunnel(context.Background(), target.Listener.Addr().String())
+	conn, err := pxy.DialTunnel(context.Background(), target.Listener.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -67,7 +67,8 @@ func NormalizeURL(rawURL string) string {
 	}
 
 	// Add scheme if missing.
-	if !strings.Contains(rawURL, "://") {
+	// A "://" after the host belongs to a parameter.
+	if i := strings.Index(rawURL, "://"); i < 0 || strings.ContainsAny(rawURL[:i], "/?#") {
 		rawURL = "http://" + rawURL
 	}
 
@@ -93,25 +94,16 @@ func NormalizeURL(rawURL string) string {
 	// Remove trailing slash from path unless root.
 	if u.Path != "/" {
 		u.Path = strings.TrimSuffix(u.Path, "/")
+		u.RawPath = strings.TrimSuffix(u.RawPath, "/")
 	}
 
 	// Sort query params for stable dedup.
 	if u.RawQuery != "" {
 		values := u.Query()
-		keys := make([]string, 0, len(values))
-		for k := range values {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		var parts []string
-		for _, k := range keys {
-			vs := values[k]
+		for _, vs := range values {
 			sort.Strings(vs)
-			for _, v := range vs {
-				parts = append(parts, k+"="+v)
-			}
 		}
-		u.RawQuery = strings.Join(parts, "&")
+		u.RawQuery = values.Encode()
 	}
 
 	return u.String()

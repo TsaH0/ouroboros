@@ -102,8 +102,73 @@ func (s *HTTPService) Send(ctx context.Context, parent *model.Flow, edits Edits,
 		sessionErr = h.Apply(ctx, preq)
 	}
 
-	// Trace callbacks run on transport goroutines (HTTP/2 writes and reads
-	// on separate ones), so every field they touch is guarded.
+	trace, timing := newTrace()
+	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), preq.Method, preq.URL.String(), bytes.NewReader(preq.Body))
+	if err != nil {
+		return nil, fmt.Errorf("create request: %w", err)
+	}
+	setHeaders(req, preq.Header)
+	req.ContentLength = int64(len(preq.Body))
+	if len(preq.Body) == 0 {
+		req.Body = http.NoBody
+	}
+
+	start := time.Now()
+	flow := &model.Flow{
+		ID: newID(), StartTime: start, Scheme: u.Scheme, Host: u.Host, Source: model.SourceRepeater,
+		Request: &model.Message{Method: preq.Method, URL: preq.URL.String(), HTTPVersion: "HTTP/1.1",
+			Headers: cloneHeaders(preq.Header), Body: preq.Body},
+		State: model.FlowPending, Protocol: model.ProtoHTTP1,
+	}
+	if parent != nil {
+		flow.ParentFlowID = parent.ID
+	}
+	if s.scope != nil {
+		flow.ScopeStatus = s.scope.Status(u)
+	}
+	resp, redirectNote, err := s.do(req, http2, edits.FollowRedirects, override)
+	total := time.Since(start)
+	var notes []string
+	if sessionErr != nil {
+		notes = append(notes, "session handling: "+sessionErr.Error())
+	}
+	if redirectNote != "" {
+		notes = append(notes, redirectNote)
+	}
+	flow.Notes = strings.Join(notes, "\n")
+	if err != nil {
+		flow.State, flow.Error, flow.Duration = model.FlowFailed, err.Error(), total
+		s.record(flow)
+		return nil, fmt.Errorf("send request: %w", err)
+	}
+	defer resp.Body.Close()
+	respBody, truncated, err := s.readBody(resp.Body)
+	t := timing()
+	t.Total = time.Since(start)
+	if err != nil {
+		err = fmt.Errorf("read response body: %w", err)
+		flow.State, flow.Error, flow.Duration = model.FlowFailed, err.Error(), t.Total
+		s.record(flow)
+		return nil, err
+	}
+	if truncated {
+		flow.AddTag(model.TagResponseTruncated)
+	}
+	msg := &model.Message{StatusCode: resp.StatusCode, HTTPVersion: formatHTTPVersion(resp.ProtoMajor, resp.ProtoMinor),
+		Headers: cloneHeaders(resp.Header), Body: respBody}
+	flow.Response, flow.State, flow.Duration = msg, model.FlowCompleted, t.Total
+	if resp.ProtoMajor == 2 {
+		flow.Protocol = model.ProtoHTTP2
+		flow.Request.HTTPVersion = "HTTP/2"
+	}
+	s.record(flow)
+	return &Result{Response: msg, Timing: t, Flow: flow}, nil
+}
+
+// newTrace returns a trace that measures the phases of one request, and a
+// function reading what it measured so far. Its callbacks run on transport
+// goroutines (HTTP/2 writes and reads on separate ones), so they are guarded.
+func newTrace() (*httptrace.ClientTrace, func() Timing) {
 	var (
 		mu                                   sync.Mutex
 		t                                    Timing
@@ -127,84 +192,11 @@ func (s *HTTPService) Send(ctx context.Context, parent *model.Flow, edits Edits,
 			})
 		},
 	}
-	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), preq.Method, preq.URL.String(), bytes.NewReader(preq.Body))
-	if err != nil {
-		return nil, fmt.Errorf("create request: %w", err)
+	return trace, func() Timing {
+		mu.Lock()
+		defer mu.Unlock()
+		return t
 	}
-	for k, vals := range preq.Header {
-		switch {
-		case strings.EqualFold(k, "Host"):
-			if len(vals) > 0 && vals[0] != "" {
-				req.Host = vals[0]
-			}
-		case strings.EqualFold(k, "Content-Length"):
-		default:
-			req.Header[k] = append([]string(nil), vals...)
-		}
-	}
-	req.ContentLength = int64(len(preq.Body))
-	if len(preq.Body) == 0 {
-		req.Body = http.NoBody
-	}
-
-	client := s.noRedirect
-	if edits.FollowRedirects || client == nil {
-		client = s.client
-	}
-	if http2 {
-		c := *s.h2
-		if !edits.FollowRedirects {
-			c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-		}
-		client = &c
-	}
-	start := time.Now()
-	flow := &model.Flow{
-		ID: newID(), StartTime: start, Scheme: u.Scheme, Host: u.Host, Source: model.SourceRepeater,
-		Request: &model.Message{Method: preq.Method, URL: preq.URL.String(), HTTPVersion: "HTTP/1.1",
-			Headers: cloneHeaders(preq.Header), Body: preq.Body},
-		State: model.FlowPending, Protocol: model.ProtoHTTP1,
-	}
-	if parent != nil {
-		flow.ParentFlowID = parent.ID
-	}
-	if s.scope != nil {
-		flow.ScopeStatus = s.scope.Status(u)
-	}
-	if sessionErr != nil {
-		flow.Notes = "session handling: " + sessionErr.Error()
-	}
-	resp, err := client.Do(req)
-	total := time.Since(start)
-	if err != nil {
-		flow.State, flow.Error, flow.Duration = model.FlowFailed, err.Error(), total
-		s.record(flow)
-		return nil, fmt.Errorf("send request: %w", err)
-	}
-	defer resp.Body.Close()
-	respBody, truncated, err := s.readBody(resp.Body)
-	mu.Lock()
-	t.Total = time.Since(start)
-	timing := t
-	mu.Unlock()
-	if err != nil {
-		err = fmt.Errorf("read response body: %w", err)
-		flow.State, flow.Error, flow.Duration = model.FlowFailed, err.Error(), timing.Total
-		s.record(flow)
-		return nil, err
-	}
-	if truncated {
-		flow.AddTag(model.TagResponseTruncated)
-	}
-	msg := &model.Message{StatusCode: resp.StatusCode, HTTPVersion: formatHTTPVersion(resp.ProtoMajor, resp.ProtoMinor),
-		Headers: cloneHeaders(resp.Header), Body: respBody}
-	flow.Response, flow.State, flow.Duration = msg, model.FlowCompleted, timing.Total
-	if resp.ProtoMajor == 2 {
-		flow.Protocol = model.ProtoHTTP2
-		flow.Request.HTTPVersion = "HTTP/2"
-	}
-	s.record(flow)
-	return &Result{Response: msg, Timing: timing, Flow: flow}, nil
 }
 
 func resolve(flow *model.Flow, e Edits) (string, string, map[string][]string, []byte) {
@@ -244,7 +236,7 @@ func (s *HTTPService) SendRaw(ctx context.Context, target RawTarget, raw []byte,
 	if len(raw) > 10<<20 {
 		return nil, ErrRawTooLarge
 	}
-	host, port, err := net.SplitHostPort(target.Host)
+	host, _, err := net.SplitHostPort(target.Host)
 	if err != nil {
 		return nil, fmt.Errorf("target must be host:port: %w", err)
 	}
@@ -256,20 +248,36 @@ func (s *HTTPService) SendRaw(ctx context.Context, target RawTarget, raw []byte,
 	if s.scope != nil && !override && s.scope.Status(u) != model.ScopeInScope {
 		return nil, ErrOutOfScope
 	}
-	var t Timing
 	start := time.Now()
-	d := &net.Dialer{Timeout: 10 * time.Second}
-	dnsStart := time.Now()
-	addrs, err := net.DefaultResolver.LookupHost(ctx, host)
-	t.DNS = time.Since(dnsStart)
-	if err != nil || len(addrs) == 0 {
-		return nil, fmt.Errorf("resolve %s: %w", host, err)
+	flow := &model.Flow{ID: newID(), StartTime: start, Scheme: scheme, Host: target.Host,
+		Source: model.SourceRepeater, Protocol: model.ProtoHTTP1, Request: parseRawRequest(raw, scheme, target.Host),
+		State: model.FlowCompleted, ParentFlowID: parentID}
+	if s.scope != nil {
+		flow.ScopeStatus = s.scope.Status(u)
 	}
-	cStart := time.Now()
-	conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(addrs[0], port))
-	t.Connect = time.Since(cStart)
+	msg, t, truncated, err := s.exchangeRaw(ctx, target, host, raw)
+	t.Total = time.Since(start)
+	flow.Duration = t.Total
 	if err != nil {
+		flow.State, flow.Error = model.FlowFailed, err.Error()
+		s.record(flow)
 		return nil, err
+	}
+	flow.Response = msg
+	if truncated {
+		flow.AddTag(model.TagResponseTruncated)
+	}
+	s.record(flow)
+	return &Result{Response: msg, Timing: t, Flow: flow}, nil
+}
+
+// exchangeRaw writes raw on a new connection and reads one response.
+func (s *HTTPService) exchangeRaw(ctx context.Context, target RawTarget, host string, raw []byte) (msg *model.Message, t Timing, truncated bool, err error) {
+	trace, timing := newTrace()
+	conn, err := s.dial(httptrace.WithClientTrace(ctx, trace), target.Host)
+	t = timing()
+	if err != nil {
+		return nil, t, false, err
 	}
 	defer conn.Close()
 	if dl, ok := ctx.Deadline(); ok {
@@ -285,46 +293,33 @@ func (s *HTTPService) SendRaw(ctx context.Context, target RawTarget, raw []byte,
 		tStart := time.Now()
 		tc := tls.Client(conn, &tls.Config{ServerName: sni, NextProtos: []string{"http/1.1"}, MinVersion: tls.VersionTLS10})
 		if err := tc.HandshakeContext(ctx); err != nil {
-			return nil, fmt.Errorf("tls: %w", err)
+			return nil, t, false, fmt.Errorf("tls: %w", err)
 		}
 		t.TLS = time.Since(tStart)
 		conn = tc
 	}
 	if _, err := conn.Write(raw); err != nil {
-		return nil, err
+		return nil, t, false, err
 	}
 	wrote := time.Now()
 	var rawResp bytes.Buffer
 	tee := io.TeeReader(conn, &limitedBuffer{buf: &rawResp, max: int(s.respLimit()) + 64<<10})
 	br := bufio.NewReader(&firstByte{r: tee, onFirst: func() { t.TTFB = time.Since(wrote) }})
-	method := "GET"
+	method := http.MethodGet
 	if i := bytes.IndexByte(raw, ' '); i > 0 {
 		method = string(raw[:i])
 	}
 	resp, err := http.ReadResponse(br, &http.Request{Method: method})
 	if err != nil {
-		return nil, fmt.Errorf("read response: %w", err)
+		return nil, t, false, fmt.Errorf("read response: %w", err)
 	}
+	defer resp.Body.Close()
 	body, truncated, err := s.readBody(resp.Body)
-	resp.Body.Close()
-	t.Total = time.Since(start)
 	if err != nil && len(body) == 0 {
-		return nil, err
+		return nil, t, false, fmt.Errorf("read response body: %w", err)
 	}
-	reqMsg := parseRawRequest(raw, scheme, target.Host)
-	msg := &model.Message{StatusCode: resp.StatusCode, HTTPVersion: formatHTTPVersion(resp.ProtoMajor, resp.ProtoMinor),
-		Headers: cloneHeaders(resp.Header), Body: body, Raw: rawResp.Bytes()}
-	flow := &model.Flow{ID: newID(), StartTime: start, Duration: t.Total, Scheme: scheme, Host: target.Host,
-		Source: model.SourceRepeater, Protocol: model.ProtoHTTP1, Request: reqMsg, Response: msg,
-		State: model.FlowCompleted, ParentFlowID: parentID}
-	if truncated {
-		flow.AddTag(model.TagResponseTruncated)
-	}
-	if s.scope != nil {
-		flow.ScopeStatus = s.scope.Status(u)
-	}
-	s.record(flow)
-	return &Result{Response: msg, Timing: t, Flow: flow}, nil
+	return &model.Message{StatusCode: resp.StatusCode, HTTPVersion: formatHTTPVersion(resp.ProtoMajor, resp.ProtoMinor),
+		Headers: cloneHeaders(resp.Header), Body: body, Raw: rawResp.Bytes()}, t, truncated, nil
 }
 
 // parseRawRequest best-effort parses raw for display; Raw keeps the bytes.

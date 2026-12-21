@@ -9,6 +9,7 @@ package audit
 import (
 	"context"
 	"crypto/rand"
+	"log"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -32,6 +33,7 @@ type Check interface {
 type Engine struct {
 	store store.Store
 	bus   *bus.Bus
+	logf  func(format string, args ...any)
 
 	mu          sync.RWMutex
 	checks      []Check
@@ -52,10 +54,14 @@ const QueueSize = 4096
 
 // New returns an engine with the built-in checks. Call Start to run it.
 func New(st store.Store, b *bus.Bus) *Engine {
-	e := &Engine{store: st, bus: b, checks: BuiltinChecks(), queue: make(chan *model.Flow, QueueSize), stop: make(chan struct{})}
+	e := &Engine{store: st, bus: b, logf: log.Printf, checks: BuiltinChecks(), queue: make(chan *model.Flow, QueueSize), stop: make(chan struct{})}
 	e.enabled.Store(true)
 	return e
 }
+
+// SetLogf sets where errors are reported (default log.Printf). Call it before
+// Start.
+func (e *Engine) SetLogf(logf func(format string, args ...any)) { e.logf = logf }
 
 // AddCheck registers an extra check (e.g. from an extension).
 func (e *Engine) AddCheck(c Check) {
@@ -70,10 +76,10 @@ func (e *Engine) SetEnabled(on bool) { e.enabled.Store(on) }
 // Enabled reports whether passive scanning runs.
 func (e *Engine) Enabled() bool { return e.enabled.Load() }
 
-// SetInScopeOnly skips out-of-scope flows when on.
+// SetInScopeOnly skips flows that are not in scope when on.
 func (e *Engine) SetInScopeOnly(on bool) { e.inScopeOnly.Store(on) }
 
-// InScopeOnly reports whether out-of-scope flows are skipped.
+// InScopeOnly reports whether flows that are not in scope are skipped.
 func (e *Engine) InScopeOnly() bool { return e.inScopeOnly.Load() }
 
 // Stats returns flows scanned and flows skipped because the queue was full.
@@ -93,6 +99,7 @@ func (e *Engine) Start(workers int) {
 				case f := <-e.queue:
 					e.Scan(context.Background(), f)
 				case <-e.stop:
+					e.drain()
 					return
 				}
 			}
@@ -100,7 +107,20 @@ func (e *Engine) Start(workers int) {
 	}
 }
 
-// Close stops the workers after the current flows.
+// drain scans what is still queued.
+func (e *Engine) drain() {
+	for {
+		select {
+		case f := <-e.queue:
+			e.Scan(context.Background(), f)
+		default:
+			return
+		}
+	}
+}
+
+// Close stops the workers once every queued flow is scanned. Submit must not
+// be called after it.
 func (e *Engine) Close() {
 	e.once.Do(func() { close(e.stop) })
 	e.wg.Wait()
@@ -124,17 +144,19 @@ func (e *Engine) Scan(ctx context.Context, f *model.Flow) []*model.Finding {
 	if f == nil || f.Request == nil || f.Response == nil {
 		return nil
 	}
-	if e.inScopeOnly.Load() && f.ScopeStatus == model.ScopeOutOfScope {
+	if e.inScopeOnly.Load() && f.ScopeStatus != model.ScopeInScope {
 		return nil
 	}
 	e.scanned.Add(1)
+	f = f.Snapshot() // the checks see bodies decompressed
+	f.Request, _ = f.Request.Decoded()
+	f.Response, _ = f.Response.Decoded()
 	e.mu.RLock()
 	checks := append([]Check(nil), e.checks...)
 	e.mu.RUnlock()
 	var created []*model.Finding
 	for _, c := range checks {
 		for _, fd := range runSafe(c, f) {
-			fd := fd
 			if fd.CheckID == "" {
 				fd.CheckID = c.ID()
 			}
@@ -160,7 +182,11 @@ func (e *Engine) Scan(ctx context.Context, f *model.Flow) []*model.Finding {
 				fd.CreatedAt = time.Now()
 			}
 			isNew, err := e.store.SaveFinding(ctx, &fd)
-			if err != nil || !isNew {
+			if err != nil {
+				e.logf("audit: finding %q was not saved: %v", fd.Title, err)
+				continue
+			}
+			if !isNew {
 				continue
 			}
 			created = append(created, &fd)

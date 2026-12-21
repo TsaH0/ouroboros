@@ -2,8 +2,9 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"net"
+	"net/url"
 
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
@@ -11,6 +12,7 @@ import (
 	"github.com/TsaH0/ouroboros/internal/model"
 	"github.com/TsaH0/ouroboros/internal/repeater"
 	"github.com/TsaH0/ouroboros/internal/scope"
+	"github.com/TsaH0/ouroboros/internal/store"
 	"github.com/TsaH0/ouroboros/internal/workspace"
 )
 
@@ -173,12 +175,7 @@ func (m *AppModel) closeFloating() {
 // ----------------------------------------------------------------- Scope --
 
 // hostOnly strips the port: scope rules match host names.
-func hostOnly(host string) string {
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		return h
-	}
-	return host
-}
+func hostOnly(host string) string { return (&url.URL{Host: host}).Hostname() }
 
 func literalHostRule(host string, action scope.Action, priority int) scope.Rule {
 	return scope.Rule{
@@ -259,18 +256,20 @@ func (m *AppModel) wipeAllHistory() error {
 	if m.eng != nil {
 		clearFlows = m.eng.ClearHistory // also resets the site map and logger
 	}
-	if err := clearFlows(context.Background()); err != nil {
-		return err
+	err := clearFlows(context.Background())
+	if err == nil || errors.Is(err, store.ErrNotCompacted) {
+		m.clearAllHistoryScreens()
 	}
-	m.clearAllHistoryScreens()
-	return nil
+	return err
 }
 
 func (m *AppModel) handleConfirmWipeKey(v tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch v.String() {
 	case "y", "Y", "enter":
 		m.confirmWipe = false
-		if err := m.wipeAllHistory(); err != nil {
+		if err := m.wipeAllHistory(); errors.Is(err, store.ErrNotCompacted) {
+			return m, toast("⚠ %v", err)
+		} else if err != nil {
 			return m, toast("✗ History was not wiped: %v", err)
 		}
 		return m, toast("✓ History wiped")

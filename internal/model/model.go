@@ -3,12 +3,15 @@ package model
 import (
 	"bytes"
 	"fmt"
+	"net/http"
 	"net/url"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/TsaH0/ouroboros/internal/httpenc"
 )
 
 // ScopeStatus indicates whether a flow's target is within the authorized scope.
@@ -136,6 +139,22 @@ func (f *Flow) AddTag(tag string) {
 	}
 }
 
+// Snapshot returns a copy that later changes to f do not affect. Headers and
+// bodies are shared, because they are replaced as a whole, never edited.
+func (f *Flow) Snapshot() *Flow {
+	c := *f
+	c.Tags = slices.Clone(f.Tags)
+	if f.Request != nil {
+		r := *f.Request
+		c.Request = &r
+	}
+	if f.Response != nil {
+		r := *f.Response
+		c.Response = &r
+	}
+	return &c
+}
+
 // FlowSummary is the lean metadata row used by tables and paginated listings.
 // It never carries bodies.
 type FlowSummary struct {
@@ -163,6 +182,9 @@ type FlowSummary struct {
 
 // Summarize derives the metadata row of a fully loaded flow.
 func Summarize(f *Flow) FlowSummary {
+	if f.Partial && f.Summary != nil {
+		return *f.Summary // sizes and type cannot be computed without the bodies
+	}
 	s := FlowSummary{
 		ID: f.ID, StartTime: f.StartTime, Duration: f.Duration, Scheme: f.Scheme,
 		Host: f.Host, Source: f.EffectiveSource(), Protocol: f.Protocol,
@@ -280,32 +302,44 @@ func (m *Message) WireBytes(isRequest bool) []byte {
 	return b.Bytes()
 }
 
+// maxDecodedBody bounds what DecodedBody inflates a compressed body to.
+const maxDecodedBody = 32 << 20
+
+// DecodedBody returns the body with its Content-Encoding undone, or the body
+// as captured when it is not encoded or cannot be decoded. It decompresses on
+// every call; callers that need it repeatedly should keep the result.
+func (m *Message) DecodedBody() []byte {
+	if m == nil {
+		return nil
+	}
+	return httpenc.Text(m.Headers, m.Body, maxDecodedBody)
+}
+
+// Decoded returns the message with its Content-Encoding undone and that header
+// removed, for scanning, display and editing. It is m itself when there is
+// nothing to decode. complete is false when part of the body is missing.
+func (m *Message) Decoded() (d *Message, complete bool) {
+	if m == nil {
+		return nil, true
+	}
+	body, complete, err := httpenc.Decode(m.Headers, m.Body, maxDecodedBody)
+	if err != nil {
+		return m, true
+	}
+	c := *m
+	c.Body, c.Raw = body, nil
+	c.Headers = make(map[string][]string, len(m.Headers))
+	for k, v := range m.Headers {
+		if !strings.EqualFold(k, "Content-Encoding") {
+			c.Headers[k] = v
+		}
+	}
+	return &c, complete
+}
+
 func statusText(code int) string {
-	switch code {
-	case 200:
-		return "OK"
-	case 201:
-		return "Created"
-	case 204:
-		return "No Content"
-	case 301:
-		return "Moved Permanently"
-	case 302:
-		return "Found"
-	case 304:
-		return "Not Modified"
-	case 400:
-		return "Bad Request"
-	case 401:
-		return "Unauthorized"
-	case 403:
-		return "Forbidden"
-	case 404:
-		return "Not Found"
-	case 500:
-		return "Internal Server Error"
-	case 502:
-		return "Bad Gateway"
+	if t := http.StatusText(code); t != "" {
+		return t
 	}
 	return strconv.Itoa(code)
 }

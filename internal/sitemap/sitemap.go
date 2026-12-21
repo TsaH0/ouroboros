@@ -53,13 +53,20 @@ func (t *Tree) Generation() uint64 {
 const maxSegments = 32
 
 func (t *Tree) walk(u *url.URL, create bool) []*Node {
-	hostKey := strings.ToLower(u.Scheme + "://" + u.Host)
+	host := strings.ToLower(u.Host)
+	switch u.Scheme { // a default port does not make another host
+	case "https":
+		host = strings.TrimSuffix(host, ":443")
+	case "http":
+		host = strings.TrimSuffix(host, ":80")
+	}
+	hostKey := strings.ToLower(u.Scheme) + "://" + host
 	h, ok := t.hosts[hostKey]
 	if !ok {
 		if !create {
 			return nil
 		}
-		h = newNode(strings.ToLower(u.Host), hostKey)
+		h = newNode(host, hostKey)
 		t.hosts[hostKey] = h
 	}
 	chain := []*Node{h}
@@ -167,14 +174,14 @@ func ParamNames(u *url.URL, req *model.Message) []string {
 		ct := model.MIMEOf(req.Headers)
 		switch {
 		case ct == "application/x-www-form-urlencoded":
-			if v, err := url.ParseQuery(string(req.Body)); err == nil {
+			if v, err := url.ParseQuery(string(req.DecodedBody())); err == nil {
 				for k := range v {
 					set[k] = true
 				}
 			}
 		case strings.Contains(ct, "json"):
 			var m map[string]any
-			if json.Unmarshal(req.Body, &m) == nil {
+			if json.Unmarshal(req.DecodedBody(), &m) == nil {
 				for k := range m {
 					set[k] = true
 				}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"time"
 )
 
 // DefaultCommandRunner is the default implementation of CommandRunner
@@ -15,6 +16,7 @@ type DefaultCommandRunner struct{}
 func (DefaultCommandRunner) Run(ctx context.Context, name string, args []string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Env = os.Environ()
+	cmd.WaitDelay = 5 * time.Second // do not wait for children that keep stdout open
 	out, err := cmd.Output()
 	if err != nil {
 		if ctx.Err() != nil {

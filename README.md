@@ -76,6 +76,16 @@ The proxy has no UI dependency: it publishes events on `internal/bus`, and the T
 
 ---
 
+### How traffic is handled
+
+- **Requests arrive as the client sent them**: nothing is added (no `User-Agent`), and a `Host` header that differs from the URL is kept. The one change is `Accept-Encoding`, which is reduced to encodings Ouroboros can decode (gzip, deflate, zstd); Brotli is not requested.
+- **Compressed bodies are decoded** for rules, extensions, the passive scanner, search and MCP tools. A response nobody changed is passed on byte for byte.
+- **Live streams** (server-sent events, gRPC server streaming, NDJSON) are relayed as they arrive. Hooks see only their headers, and they are never paused. gRPC client and bidirectional streaming are not supported.
+- **The upstream proxy** also applies to the Repeater and to session macros.
+- **Repeater redirects** stop at the edge of the scope unless you confirmed sending out of scope.
+
+---
+
 ## Installation
 
 Requires **Go 1.26+**.
@@ -165,7 +175,7 @@ Press `?` at any time inside Ouroboros to open the interactive cheat sheet.
 | `0` | Open another HTTP History pane |
 | `Ctrl+P` / `:` | Command palette: workspaces, `recon`, `sequencer`, `match-replace`, `options`, `extensions`, plus `:w`, `:e`, `:ls`, `:clear`, `:wipe`, `:q` |
 | `Ctrl+S` | Send selected flow to Repeater / Comparer A·B / Decoder / Sequencer / Inspector / extension action |
-| `Ctrl+E` | Edit the selected request in `$EDITOR` (opens a Repeater tab); in Repeater edits the current tab; in Intercept edits a paused response |
+| `Ctrl+E` | Edit the selected request in `$EDITOR` (opens a Repeater tab); in Repeater edits the current tab; in Intercept edits the paused request or response |
 | `I` / `z` | Inspector (params, cookies, JWTs, smart decoding) / Zoom focused pane |
 | `T` | Toggle request interception ON/OFF (response interception: `:options`) |
 | `Ctrl+h` / `j` / `k` / `l` | Move focus between split panes |
@@ -178,7 +188,7 @@ Press `?` at any time inside Ouroboros to open the interactive cheat sheet.
 | Key | Action |
 |---|---|
 | `j` / `k` | Navigate flows (updates live Request/Response split preview) |
-| `/` | Filter: a plain word searches host, path, method and status; the query language supports `host:` `method:` `status:` (`404`, `4xx`, `>=400`, `400-599`) `path:` `ext:` `mime:` `source:` `in:scope` `tag:` and full-text `body~` `req~` `resp~` `header~`, with `-` to negate |
+| `/` | Filter: a plain word searches host, path, method and status; the query language supports `host:` `method:` `status:` (`404`, `4xx`, `>=400`, `400-599`) `path:` `ext:` `mime:` `source:` `in:scope` `tag:` and full-text `body~` `req~` `resp~` `header~`, with `-` to negate. In stored history `body~`, `req~` and `resp~` also search headers |
 | `v` / `Tab` | Toggle live split preview / Switch Request & Response preview tab |
 | `w` | Open the WebSocket viewer for the selected connection |
 | `Enter` | Open full-screen Flow Detail (`Tab` cycles All/Req/Resp, `m` cycles Pretty/Raw/Headers/Params/Hex, `p` toggles Pretty/Raw) |
@@ -196,7 +206,7 @@ Press `?` at any time inside Ouroboros to open the interactive cheat sheet.
 | `Enter` / `s` / `F5` | Send request in Repeater (`F5` / `Ctrl+J` works while in INSERT mode) |
 | `R` / `p` / `y` | Toggle Follow Redirects / Toggle JSON pretty-print / Copy edited request as `curl` |
 | `[` / `]` / `t` / `X` | Repeater tabs: previous / next / new (clone) / close |
-| `<` / `>` / `H` | Step through the tab's send history / Toggle HTTP/2 |
+| `<` / `>` / `H` | Step through the tab's send history (an unsent edit is kept after the last entry) / Toggle HTTP/2. Tabs survive closing the pane |
 
 ### Tools
 
@@ -209,7 +219,7 @@ Press `?` at any time inside Ouroboros to open the interactive cheat sheet.
 | `8` Logger | `/` query (same language as History, e.g. `source:repeater`) |
 | WebSockets | `G` follow live frames, `x` text / hex, `a` this connection / all, `/` filter |
 | `:options` | HTTP/2, response interception, passive scanner on/off and scope, TLS pass-through list, upstream proxy |
-| `:match-replace` | `a` add `part \| match \| replace \| regex(y/n) \| comment`, `space` toggle, `d` delete |
+| `:match-replace` | `a` add `part \| match \| replace \| regex(y/n) \| comment`, `space` toggle, `d` delete; write `\\|` for a literal pipe |
 
 ### Extensions
 
@@ -295,7 +305,8 @@ ouroboros --install-skill --skill-dir ~/.gemini/antigravity-cli/skills/ouroboros
 - Scope rules that cannot be compiled are rejected; if a stored rule is broken, nothing is in scope until it is fixed. An intercepted request cannot be edited to point outside the scope.
 - Only test systems you own or have explicit authorization to test (e.g., PortSwigger Web Security Academy labs or authorized bug bounty programs).
 - All data stays local (`~/.config/ouroboros/ouroboros.db`, `~/.config/ouroboros/ca.pem`).
-- Captured traffic may contain session tokens and credentials; protect your SQLite database accordingly.
+- Captured traffic may contain session tokens and credentials. A new database is readable only by you; protect copies of it. Wiping history also compacts the file, so deleted traffic does not linger in it.
+- A damaged CA certificate or key is reported as an error and never silently replaced, because devices that trust the old one would stop working.
 
 ## Development
 

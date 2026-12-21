@@ -387,7 +387,7 @@ func (m *HistoryModel) handlePresetPicker(v tea.KeyPressMsg) (workspace.View, te
 		if m.presetCursor > 0 {
 			m.presetCursor--
 		}
-	case "enter", " ":
+	case "enter", "space":
 		var id, name string
 		if m.presetCursor == 0 {
 			id, name = "", "Global"

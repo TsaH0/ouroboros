@@ -92,7 +92,7 @@ func renderInspector(f *model.Flow) string {
 	if len(f.Tags) > 0 {
 		meta = append(meta, "tags: "+strings.Join(f.Tags, ","))
 	}
-	b.WriteString(stMuted.Render(strings.Join(meta, " · ")) + "\n")
+	b.WriteString(stMuted.Render(sanitizeForTUI(strings.Join(meta, " · "))) + "\n")
 	if f.Notes != "" {
 		b.WriteString(stWarn.Render("notes: ") + sanitizeForTUI(f.Notes) + "\n")
 	}
@@ -107,7 +107,7 @@ func renderInspector(f *model.Flow) string {
 	}
 	ct := strings.ToLower(headerGet(f.Request.Headers, "Content-Type"))
 	if strings.Contains(ct, "x-www-form-urlencoded") {
-		if vals, err := url.ParseQuery(string(f.Request.Body)); err == nil && len(vals) > 0 {
+		if vals, err := url.ParseQuery(string(f.Request.DecodedBody())); err == nil && len(vals) > 0 {
 			b.WriteString("\n" + stTitle.Render("Body parameters") + "\n")
 			for _, k := range sortedKeys(vals) {
 				for _, val := range vals[k] {
@@ -154,7 +154,7 @@ func renderInspector(f *model.Flow) string {
 			}
 		}
 		b.WriteString("\n" + stTitle.Render("Response") + "  " + renderStatusBadge(f.Response.StatusCode) +
-			stMuted.Render(fmt.Sprintf("  %s · %s", headerGet(f.Response.Headers, "Content-Type"), formatByteSize(len(f.Response.Body)))) + "\n")
+			stMuted.Render(fmt.Sprintf("  %s · %s", sanitizeForTUI(headerGet(f.Response.Headers, "Content-Type")), formatByteSize(len(f.Response.Body)))) + "\n")
 	}
 	return b.String()
 }
@@ -323,8 +323,17 @@ func openInEditor(content []byte, target editTarget, f *model.Flow) tea.Cmd {
 			return editorDoneMsg{target: target, flow: f, err: fmt.Errorf("editor: %w", err)}
 		}
 		data, err := os.ReadFile(path)
-		return editorDoneMsg{target: target, flow: f, data: data, err: err}
+		return editorDoneMsg{target: target, flow: f, data: dropEditorNewline(content, data), err: err}
 	})
+}
+
+// dropEditorNewline removes the line break editors add to the end of a file,
+// unless the text already ended with one: it would become part of the body.
+func dropEditorNewline(before, after []byte) []byte {
+	if bytes.HasSuffix(before, []byte("\n")) || !bytes.HasSuffix(after, []byte("\n")) {
+		return after
+	}
+	return bytes.TrimSuffix(after[:len(after)-1], []byte("\r"))
 }
 
 func (m *AppModel) editFlowInEditor(f *model.Flow, target editTarget) tea.Cmd {
@@ -355,15 +364,24 @@ func parseEditedRequest(raw []byte, base *model.Flow) (*model.Message, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse edited request: %w", err)
 	}
+	// http.ReadRequest drops the Host header when the target is a full URL.
+	hostHeader := headerGet(parseHeaders(string(head)), "Host")
 	target := req.RequestURI
 	if !strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://") {
 		scheme := "https"
 		if base != nil && base.Scheme != "" {
 			scheme = base.Scheme
 		}
-		host := req.Host
-		if host == "" && base != nil {
+		host := hostHeader
+		if base != nil && (host == "" || base.Request != nil && host == headerGet(base.Request.Headers, "Host")) {
+			// An untouched Host header that differs from the URL is not where
+			// the request goes.
 			host = base.Host
+			if base.Request != nil {
+				if u, err := url.Parse(base.Request.URL); err == nil && u.Host != "" {
+					host = u.Host
+				}
+			}
 		}
 		if host == "" {
 			return nil, errors.New("edited request has no Host header")
@@ -374,8 +392,9 @@ func parseEditedRequest(raw []byte, base *model.Flow) (*model.Message, error) {
 	for k, v := range req.Header {
 		h[k] = v
 	}
-	if req.Host != "" {
-		h["Host"] = []string{req.Host}
+	// The Host header follows the URL unless they were made to differ.
+	if u, err := url.Parse(target); hostHeader != "" && (err != nil || !strings.EqualFold(u.Host, hostHeader)) {
+		h["Host"] = []string{hostHeader}
 	}
 	if _, ok := h["Content-Length"]; ok {
 		h["Content-Length"] = []string{strconv.Itoa(len(body))}
@@ -392,7 +411,7 @@ func parseEditedResponse(raw []byte) (*msg.EditedResponse, error) {
 		return nil, errors.New("status line must look like: HTTP/1.1 200 OK")
 	}
 	code, err := strconv.Atoi(fields[1])
-	if err != nil || code < 100 || code > 999 {
+	if err != nil || code < 200 || code > 999 {
 		return nil, fmt.Errorf("bad status code %q", fields[1])
 	}
 	h := map[string][]string{}

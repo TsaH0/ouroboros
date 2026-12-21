@@ -1,6 +1,8 @@
 package audit
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"strings"
 	"testing"
@@ -118,5 +120,77 @@ func TestAsyncWorkersAndPanickingCheck(t *testing.T) {
 	}
 	if all, _ := st.ListFindings(context.Background(), store.FindingFilter{}); len(all) != 1 {
 		t.Fatalf("findings %d", len(all))
+	}
+}
+
+// Evidence goes to findings.json, the UI and AI agents.
+func TestCookieEvidenceHasNoValue(t *testing.T) {
+	e := New(store.NewMemoryStore(), nil)
+	got := e.Scan(context.Background(), mk("https", "https://app.example.com/login", nil,
+		map[string][]string{"Set-Cookie": {"sessionid=s3cr3t; Path=/; Domain=example.com"}}, ""))
+	if len(got) != 1 || strings.Contains(got[0].Evidence, "s3cr3t") || !strings.Contains(got[0].Evidence, "Path=/; Domain=example.com") {
+		t.Fatalf("findings = %+v", got)
+	}
+}
+
+func TestCompressedBodiesAreScanned(t *testing.T) {
+	var b bytes.Buffer
+	zw := gzip.NewWriter(&b)
+	zw.Write([]byte(strings.Repeat("var k = 1;\n", 50) + `var k = "AKIAIOSFODNN7EXAMPLE";` + strings.Repeat("\nvar k = 1;", 50)))
+	zw.Close()
+	e := New(store.NewMemoryStore(), nil)
+	f := mk("https", "https://app.example.com/app.js", nil, map[string][]string{"Content-Encoding": {"gzip"}}, b.String())
+	if got := checkIDs(e.Scan(context.Background(), f)); !got["secret-exposure"] {
+		t.Fatalf("findings = %v", got)
+	}
+	if f.Response.Headers["Content-Encoding"] == nil || !bytes.Equal(f.Response.Body, b.Bytes()) {
+		t.Fatal("scanning changed the flow")
+	}
+}
+
+func TestInScopeOnlySkipsUnknownScope(t *testing.T) {
+	e := New(store.NewMemoryStore(), nil)
+	e.SetInScopeOnly(true)
+	f := mk("https", "https://app.example.com/", nil, map[string][]string{"Server": {"nginx/1.18.0"}}, "")
+	for _, status := range []model.ScopeStatus{model.ScopeUnknown, model.ScopeOutOfScope, ""} {
+		f.ScopeStatus = status
+		if got := e.Scan(context.Background(), f); len(got) != 0 {
+			t.Errorf("%q: %d findings, want none", status, len(got))
+		}
+	}
+	f.ScopeStatus = model.ScopeInScope
+	if got := e.Scan(context.Background(), f); len(got) != 1 {
+		t.Errorf("in scope: %d findings, want 1", len(got))
+	}
+}
+
+func TestSameSiteKnowsPublicSuffixes(t *testing.T) {
+	for _, c := range []struct {
+		origin, host string
+		want         bool
+	}{
+		{"https://evil.co.uk", "bank.co.uk", false},
+		{"https://a.github.io", "b.github.io", false},
+		{"https://www.bank.co.uk", "api.bank.co.uk:8443", true},
+		{"http://localhost:3000", "localhost:8080", true},
+		{"http://10.1.2.3", "10.9.2.3", false},
+	} {
+		if got := sameSite(c.origin, c.host); got != c.want {
+			t.Errorf("sameSite(%s, %s) = %v", c.origin, c.host, got)
+		}
+	}
+}
+
+// In CI the process ends right after the last request; flows still queued
+// must be scanned or --fail-on passes a build it should fail.
+func TestCloseScansWhatIsQueued(t *testing.T) {
+	e := New(store.NewMemoryStore(), nil)
+	for range 200 {
+		e.Submit(mk("https", "https://app.example.com/", nil, nil, ""))
+	}
+	e.Start(1)
+	e.Close()
+	if n, _ := e.Stats(); n != 200 {
+		t.Fatalf("scanned %d of 200 queued flows", n)
 	}
 }
