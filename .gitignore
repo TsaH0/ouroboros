@@ -5,3 +5,10 @@
 *.db
 *.db-shm
 *.db-wal
+
+# Secrets: jj adds every new file that is not ignored
+.env
+.env.*
+!.env.example
+*.pem
+*.key
