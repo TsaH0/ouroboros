@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"net/url"
 	"slices"
 	"sync"
@@ -122,11 +123,18 @@ func New(ctx context.Context, st store.Store, cfg Config) (*Engine, error) {
 			e.Proxy.SetCA(ca)
 		}
 	}
-	// Every tool leaves through the same upstream proxy as proxied traffic.
-	e.Sessions = session.New(session.NewClient(e.Proxy.UpstreamFor))
+	// Every tool leaves through the same upstream proxy, with the same TLS
+	// settings, as proxied traffic.
+	macros := session.NewClient(e.Proxy.UpstreamFor)
+	if tr, ok := macros.Transport.(*http.Transport); ok {
+		macros.Transport = e.Proxy.Transport(tr)
+	}
+	e.Sessions = session.New(macros)
 	e.Repeater = repeater.NewHTTPService(e.Scope)
+	e.Repeater.WrapTransports(e.Proxy.Transport)
 	e.Repeater.SetUpstreamProxy(e.Proxy.UpstreamFor)
 	e.Repeater.SetRecorder(e.RecordFlow)
+	e.Repeater.SetFrameRecorder(e.RecordFrame)
 	e.Repeater.SetSessionHandler(e.Sessions)
 	e.Audit = audit.New(st, e.Bus)
 	e.Audit.SetLogf(logf)
@@ -274,6 +282,15 @@ func (e *Engine) RecordFlow(f *model.Flow) {
 		e.logf("engine: flow %s was not saved: %v", f.ID, err)
 	}
 	e.Bus.Publish(msg.FlowCompleted{Flow: f})
+}
+
+// RecordFrame saves a WebSocket frame sent or received by a tool and announces
+// it, like the frames the proxy relays.
+func (e *Engine) RecordFrame(m *model.WSMessage) {
+	if err := e.Store.SaveWSMessage(context.Background(), m); err != nil {
+		e.logf("engine: websocket frame %s was not saved: %v", m.ID, err)
+	}
+	e.Bus.Publish(msg.WSFrame{Msg: m})
 }
 
 // SetMatchReplaceRules validates, installs and persists rules.

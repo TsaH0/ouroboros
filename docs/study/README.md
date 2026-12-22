@@ -36,15 +36,16 @@ follow-up questions. Practice against local test servers and made-up data.
 | 14 | [Design lab](14-interview-readiness-and-design-lab.md) | Exercises that test whether you really understand it |
 | 15 | [The fuzzer](15-fuzzer.md) | Rate limits, backpressure, cancellation, and telling odd responses from normal ones |
 | 16 | [Reports and CI](16-reports-and-ci.md) | SARIF, removing credentials, and escaping text an attacker wrote |
+| 17 | [Protocol depth](17-protocols.md) | Resending WebSocket messages, GraphQL, protobuf and gRPC viewers, client certificates |
 
 ## Facts to have at your fingertips
 
 - **What it is:** an intercepting HTTP/HTTPS proxy for security testing, with
   a terminal UI, written in Go. Think of a small Burp Suite or Caido that
   runs over SSH.
-- **Size:** about 27,000 lines of Go plus 12,000 lines of tests, in 36
-  packages, with 416 test functions.
-- **History:** 54 commits. The first ones date from 2026-08-06, under the
+- **Size:** about 28,500 lines of Go plus 13,300 lines of tests, in 37
+  packages, with 450 test functions.
+- **History:** 55 commits. The first ones date from 2026-08-06, under the
   name **Sentinel**; it became Ouroboros a day later. Large rounds of work
   followed on 2026-12-02 and from 2026-12-19 to 2026-12-22.
 - **Stack:** Go 1.26. Bubble Tea, Bubbles and Lip Gloss v2 for the UI,
@@ -58,7 +59,7 @@ follow-up questions. Practice against local test servers and made-up data.
 ## Where the facts come from
 
 Everything here was checked against the code, the tests and `git log` on
-2026-12-21. The repository has no log of design decisions, so reasons come
+2026-12-22. The repository has no log of design decisions, so reasons come
 from commit messages and code comments, cited by commit hash such as
 `906eb30`. Where no reason was written down, the guide gives an engineering
 argument. In an interview, keep the two apart.

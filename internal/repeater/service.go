@@ -45,13 +45,15 @@ type HTTPService struct {
 	maxRespBytes int64
 	upstream     atomic.Pointer[ProxyFunc]
 	recorder     atomic.Pointer[Recorder]
+	frames       atomic.Pointer[FrameRecorder]
 	sessions     atomic.Pointer[session.Handler]
+	wsWait       wsWaits
 }
 
 // NewHTTPService creates a new HTTPService with an optional scope checker.
 // If sc is nil, scope enforcement is disabled.
 func NewHTTPService(sc scope.Service) *HTTPService {
-	s := &HTTPService{scope: sc, maxRespBytes: DefaultMaxResponseBytes}
+	s := &HTTPService{scope: sc, maxRespBytes: DefaultMaxResponseBytes, wsWait: defaultWSWaits}
 	s.client = &http.Client{Transport: s.newTransport(false), Timeout: 30 * time.Second}
 	s.h2 = &http.Client{Transport: s.newTransport(true), Timeout: 30 * time.Second}
 	return s
@@ -72,6 +74,16 @@ func (s *HTTPService) newTransport(h2 bool) *http.Transport {
 		IdleConnTimeout:       60 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 30 * time.Second,
+	}
+}
+
+// WrapTransports replaces the transports with what wrap makes of them, e.g. to
+// apply TLS settings. Call it once, before the first send.
+func (s *HTTPService) WrapTransports(wrap func(*http.Transport) http.RoundTripper) {
+	for _, c := range []*http.Client{s.client, s.h2} {
+		if tr, ok := c.Transport.(*http.Transport); ok {
+			c.Transport = wrap(tr)
+		}
 	}
 }
 

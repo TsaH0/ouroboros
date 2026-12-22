@@ -14,6 +14,7 @@ import (
 	"github.com/atotto/clipboard"
 
 	"github.com/TsaH0/ouroboros/internal/curl"
+	"github.com/TsaH0/ouroboros/internal/decode"
 	"github.com/TsaH0/ouroboros/internal/httpenc"
 	"github.com/TsaH0/ouroboros/internal/model"
 )
@@ -91,7 +92,7 @@ const (
 
 // bodyOptions controls how a body is displayed.
 type bodyOptions struct {
-	pretty bool // indent JSON
+	pretty bool // indent JSON and decode structured formats
 	limit  int  // bytes shown
 }
 
@@ -129,7 +130,10 @@ func renderBody(data []byte, headers map[string][]string, label string, opts bod
 		}
 		prefix, data = stMuted.Render(note)+"\n", dec
 	}
-	if pretty, ok := maybePrettyJSON(data, headers, opts.pretty); ok {
+	if v, ok := decode.Body(headers, data); ok && opts.pretty {
+		prefix += stMuted.Render("["+sanitizeForTUI(v.Kind)+"]") + "\n"
+		data = []byte(v.Text)
+	} else if pretty, ok := maybePrettyJSON(data, headers, opts.pretty); ok {
 		data = pretty
 	}
 	shown, cut := clip(data, opts.limit)
@@ -242,6 +246,11 @@ func renderRequestBlock(req *model.Message, opts bodyOptions) string {
 		lipgloss.NewStyle().Bold(true).Render(sanitizeForTUI(req.URL)) + " " +
 		stMuted.Render(sanitizeForTUI(ver)) + "\n")
 	writeStyledHeaders(&b, req.Headers)
+	if v, ok := decode.GraphQLURL(req.URL); ok && opts.pretty {
+		text, cut := clip([]byte(v.Text), opts.limit)
+		b.WriteString("\n" + stMuted.Render("["+sanitizeForTUI(v.Kind)+" in the URL]") + "\n" +
+			sanitizeForTUI(string(trimPartialRune(text, cut))) + clipNote(cut, opts.limit) + "\n")
+	}
 	if len(req.Body) > 0 {
 		b.WriteString("\n" + renderBody(req.Body, req.Headers, "Request Body", opts) + "\n")
 	}

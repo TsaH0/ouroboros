@@ -7,6 +7,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/TsaH0/ouroboros/internal/decode"
 	"github.com/TsaH0/ouroboros/internal/model"
 	"github.com/TsaH0/ouroboros/internal/msg"
 	"github.com/TsaH0/ouroboros/internal/store"
@@ -26,10 +27,23 @@ type websocketsView struct {
 	frames []*model.WSMessage
 	shown  []*model.WSMessage // frames that pass the filter
 	cursor int
-	hex    bool
+	format wsFormat
 	filter filterInput
 	err    error
+
+	send    wsSender    // nil without an engine
+	compose *wsComposer // open while a message is edited
 }
+
+// wsFormat is how the selected frame is shown.
+type wsFormat int
+
+const (
+	wsText wsFormat = iota
+	wsHex
+	wsProtobuf // frames do not say what they hold, so this is the user's call
+	wsFormats
+)
 
 func newWebsocketsView(st store.Store, id string) *websocketsView {
 	return &websocketsView{toolBase: toolBase{id: id}, st: st, filter: newFilterInput("filter by host, direction, type or payload")}
@@ -37,9 +51,9 @@ func newWebsocketsView(st store.Store, id string) *websocketsView {
 
 func (v *websocketsView) Title() string { return "WebSockets" }
 func (v *websocketsView) HelpText() string {
-	return "j/k: move  G: follow live  x: text/hex  a: one/all connections  /: filter  q: back"
+	return "j/k: move  G: follow live  e: edit & resend  x: text/hex/protobuf  a: one/all connections  /: filter  q: back"
 }
-func (v *websocketsView) IsEditing() bool { return v.filter.editing }
+func (v *websocketsView) IsEditing() bool { return v.filter.editing || v.compose != nil }
 
 // show switches to a connection ("" = all) and loads its newest frames.
 func (v *websocketsView) show(connID string) tea.Cmd {
@@ -108,7 +122,20 @@ func (v *websocketsView) Update(m tea.Msg) (workspace.View, tea.Cmd) {
 	switch e := m.(type) {
 	case msg.WSFrame:
 		v.addFrame(e.Msg)
+	case wsSentMsg:
+		if v.compose == nil || v.compose != e.c || !v.compose.sent(e) {
+			return v, nil
+		}
+		v.compose = nil
+		replies := fmt.Sprintf("%d replies", e.res.Replies)
+		if e.res.Replies == 1 {
+			replies = "1 reply"
+		}
+		return v, tea.Batch(v.show(e.res.Flow.ID), toast("✓ Sent on a new connection · %s", replies))
 	case tea.PasteMsg:
+		if v.compose != nil {
+			return v, v.updateCompose(m)
+		}
 		if v.filter.editing {
 			var cmd tea.Cmd
 			v.filter.in, cmd = v.filter.in.Update(m)
@@ -116,6 +143,9 @@ func (v *websocketsView) Update(m tea.Msg) (workspace.View, tea.Cmd) {
 			return v, cmd
 		}
 	case tea.KeyPressMsg:
+		if v.compose != nil {
+			return v, v.updateCompose(m)
+		}
 		if ok, changed, cmd := v.filter.handle(e); ok {
 			if changed {
 				v.applyFilter()
@@ -129,7 +159,9 @@ func (v *websocketsView) Update(m tea.Msg) (workspace.View, tea.Cmd) {
 		}
 		switch k {
 		case "x":
-			v.hex = !v.hex
+			v.format = (v.format + 1) % wsFormats
+		case "e":
+			return v, v.edit()
 		case "a":
 			switch {
 			case v.connID != "":
@@ -144,6 +176,31 @@ func (v *websocketsView) Update(m tea.Msg) (workspace.View, tea.Cmd) {
 		}
 	}
 	return v, nil
+}
+
+// edit opens the selected message in the editor. A message from the server can
+// be a starting point too.
+func (v *websocketsView) edit() tea.Cmd {
+	if len(v.shown) == 0 {
+		return nil
+	}
+	if v.send == nil {
+		return toast("✗ Sending needs the engine")
+	}
+	c, err := newWSComposer(v.shown[v.cursor], v.SelectedFlow())
+	if err != nil {
+		return toast("✗ %v", err)
+	}
+	v.compose = c
+	return c.in.Focus()
+}
+
+func (v *websocketsView) updateCompose(m tea.Msg) tea.Cmd {
+	cmd, closed := v.compose.update(m, v.send)
+	if closed {
+		v.compose = nil
+	}
+	return cmd
 }
 
 // SelectedFlow is the handshake request of the selected frame's connection.
@@ -181,7 +238,15 @@ func (v *websocketsView) View() string {
 		lines[i] = v.row(v.shown[i])
 	}
 	return head + "\n" + renderRows(lines, v.cursor, v.listHeight(), v.width) +
-		"\n" + stMuted.Render(strings.Repeat("─", max(1, v.width))) + "\n" + v.detail(max(1, v.height-v.listHeight()-2))
+		"\n" + stMuted.Render(strings.Repeat("─", max(1, v.width))) + "\n" + v.lower(max(1, v.height-v.listHeight()-2))
+}
+
+// lower is the part below the list: the editor, or else the selected frame.
+func (v *websocketsView) lower(height int) string {
+	if v.compose != nil {
+		return v.compose.view(v.width, height)
+	}
+	return v.detail(height)
 }
 
 func (v *websocketsView) row(f *model.WSMessage) string {
@@ -204,10 +269,17 @@ func (v *websocketsView) row(f *model.WSMessage) string {
 func (v *websocketsView) detail(height int) string {
 	f := v.shown[v.cursor]
 	body := ""
-	if v.hex && len(f.Payload) > 0 {
+	switch {
+	case v.format == wsHex && len(f.Payload) > 0:
 		_, cut := clip(f.Payload, previewBodyLimit)
 		body = hexDump(f.Payload, 16, previewBodyLimit) + clipNote(cut, previewBodyLimit)
-	} else {
+	case v.format == wsProtobuf:
+		text, ok := decode.Protobuf(f.Payload)
+		if !ok {
+			text = "(not protobuf; x: show as text)"
+		}
+		body = sanitizeForTUI(text)
+	default:
 		body = renderBody(f.Payload, nil, "Payload", previewBody)
 	}
 	if f.Truncated {

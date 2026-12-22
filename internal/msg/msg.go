@@ -77,7 +77,8 @@ type DropInterceptedResponse struct {
 	FlowID string
 }
 
-// WSFrame is emitted for every WebSocket frame relayed by the proxy.
+// WSFrame is emitted for every WebSocket frame relayed by the proxy, sent
+// or received by a tool.
 type WSFrame struct {
 	Msg *model.WSMessage
 }

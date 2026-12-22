@@ -64,6 +64,11 @@ type Options struct {
 	// UpstreamProxy chains every upstream connection through an http://,
 	// https:// or socks5:// proxy. "" connects directly.
 	UpstreamProxy string
+	// InsecureUpstream accepts any server certificate. Like ClientCerts it is
+	// never saved: forgetting that it is on would be dangerous.
+	InsecureUpstream bool `json:"-"`
+	// ClientCerts are shown to the servers they are for; the first match wins.
+	ClientCerts []ClientCert `json:"-"`
 }
 
 // Proxy is an HTTP(S)/HTTP2/WebSocket intercepting forward proxy. It knows
@@ -86,6 +91,7 @@ type Proxy struct {
 	maxBodyBytes  int64
 	maxWSCapture  int
 	invisiblePort string          // upstream port for invisible TLS clients
+	auth          *[32]byte       // hash of the credentials clients must send; nil = none
 	dialed        sync.Map        // local address of every open upstream connection
 	closing       context.Context // ends when Close is called
 	stop          context.CancelFunc
@@ -95,6 +101,7 @@ type Proxy struct {
 type resolvedOptions struct {
 	Options
 	upstream *url.URL
+	certs    []*loadedCert
 }
 
 // interceptHolder lets an interface value be swapped atomically.
@@ -112,8 +119,8 @@ func New(s store.Store, b *bus.Bus, sc scope.Service, is intercept.Service) *Pro
 		invisiblePort: "443",
 	}
 	pxy.closing, pxy.stop = context.WithCancel(context.Background())
-	pxy.transport = pxy.newTransport(false)
-	pxy.transportH2 = pxy.newTransport(true)
+	pxy.transport = pxy.Transport(pxy.newTransport(false))
+	pxy.transportH2 = pxy.Transport(pxy.newTransport(true))
 	if b != nil {
 		pxy.bus.Store(b)
 	}
@@ -145,12 +152,16 @@ func (p *Proxy) newTransport(h2 bool) *http.Transport {
 func (p *Proxy) Close() {
 	p.closeOnce.Do(func() {
 		p.stop()
-		for _, rt := range []http.RoundTripper{p.transport, p.transportH2} {
-			if tr, ok := rt.(*http.Transport); ok {
-				tr.CloseIdleConnections()
-			}
-		}
+		p.closeIdleUpstream()
 	})
+}
+
+func (p *Proxy) closeIdleUpstream() {
+	for _, rt := range []http.RoundTripper{p.transport, p.transportH2} {
+		if tr, ok := rt.(interface{ CloseIdleConnections() }); ok {
+			tr.CloseIdleConnections()
+		}
+	}
 }
 
 // SetInvisiblePort sets the upstream port of invisible TLS clients (default
@@ -221,12 +232,13 @@ func (p *Proxy) SetOptions(o Options) error {
 			return fmt.Errorf("pass-through pattern %q: %w", pat, err)
 		}
 	}
-	p.opts.Store(r)
-	for _, rt := range []http.RoundTripper{p.transport, p.transportH2} {
-		if tr, ok := rt.(*http.Transport); ok {
-			tr.CloseIdleConnections()
-		}
+	certs, err := loadClientCerts(o.ClientCerts)
+	if err != nil {
+		return err
 	}
+	r.certs = certs
+	p.opts.Store(r)
+	p.closeIdleUpstream()
 	return nil
 }
 
@@ -427,6 +439,11 @@ func (c *trackedConn) CloseWrite() error {
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if p.isOwn(r.RemoteAddr) {
 		http.Error(w, "this address is the proxy itself", http.StatusLoopDetected)
+		return
+	}
+	if !p.authorized(r) {
+		w.Header().Set("Proxy-Authenticate", `Basic realm="ouroboros"`)
+		http.Error(w, "proxy authentication required", http.StatusProxyAuthRequired)
 		return
 	}
 	if r.Method == http.MethodConnect {

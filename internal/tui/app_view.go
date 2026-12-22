@@ -176,7 +176,8 @@ var helpSections = []helpSection{
 	{"Flow viewer & WebSockets", [][2]string{
 		{"tab", "Show both, request only, or response only"},
 		{"m / M, ← / →", "View mode: Pretty, Raw, Headers, Params, Hex (p: pretty/raw)"},
-		{"a / x / /", "WebSockets: all connections / text or hex / filter frames"},
+		{"a / x / /", "WebSockets: all connections / text, hex, protobuf / filter frames"},
+		{"e", "WebSockets: edit the message and send it on a new connection"},
 	}},
 	{"Intercept & Repeater", [][2]string{
 		{"T", "Toggle request interception (responses: :options)"},

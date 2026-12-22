@@ -91,7 +91,7 @@ func runHeadless(args []string) int {
 		return 1
 	}
 	logger.Printf("headless engine: proxy on %s (Ctrl+C to stop)", srv.Addr)
-	if w := exposureWarning(srv.Addr); w != "" {
+	for _, w := range core.warnings(srv.Addr) {
 		logger.Print(w)
 	}
 	<-ctx.Done()

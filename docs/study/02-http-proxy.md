@@ -180,7 +180,8 @@ A WebSocket starts as an HTTP request with `Upgrade: websocket`.
 `relayWebSocket` runs that request through the hooks and Intercept like any
 other, performs the handshake upstream, then `copyFrame` passes each frame on
 unchanged in both directions and stores up to 1 MiB of its payload. Messages
-themselves are recorded but not held. Closing the proxy ends the connection.
+themselves are recorded but not held; [chapter 17](17-protocols.md) explains how
+one is sent again. Closing the proxy ends the connection.
 
 - Client frames are masked with XOR, as the protocol requires. The stored copy
   is unmasked; the forwarded bytes are untouched.
@@ -212,7 +213,7 @@ A tester needs to know that what they see is what was sent. So:
 - **Invisible mode.** Clients that are not configured for a proxy can be
   redirected to it. A connection that starts with byte `0x16` is TLS and is
   routed by its SNI name; anything else is HTTP and is routed by its `Host`
-  header. TLS connections in this mode are decrypted without a scope check.
+  header. Scope and the pass-through list apply as they do for CONNECT.
 - **Self-protection.** A request for the proxy's own address would loop
   forever. `dial` remembers the local address of each upstream connection, so
   the proxy recognizes itself and answers 508.

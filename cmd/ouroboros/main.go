@@ -114,7 +114,7 @@ func runTUI(core *coreFlags) int {
 	}
 	app.SetProxyAddr(proxyServer.Addr)
 	fmt.Fprintf(os.Stderr, "proxy listening on %s\n", proxyServer.Addr)
-	if w := exposureWarning(proxyServer.Addr); w != "" {
+	for _, w := range core.warnings(proxyServer.Addr) {
 		fmt.Fprintln(os.Stderr, w)
 	}
 

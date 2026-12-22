@@ -28,6 +28,7 @@ are done.
 | Scanner workers | 2 | Run the checks |
 | HTTP connections | one per connection or HTTP/2 stream | Run `exchange()` |
 | Tunnels and WebSockets | 2 per connection | Copy one direction each |
+| WebSocket resend | 1 reader per send | Reads replies until the connection closes |
 | Fuzzer | 1 dispatcher and up to 32 workers | Hand out and send payloads |
 | Recon providers | one per tool | Run a program and read its output |
 

@@ -197,7 +197,7 @@ before they are passed on, and at saving on the request's own goroutine.
 ### F. Design, testing, security
 
 **Q31. How is it tested?**
-416 test functions, run with the race detector in CI. The proxy is tested end to
+450 test functions, run with the race detector in CI. The proxy is tested end to
 end with local servers. The store runs on real files. The filter language is
 checked by comparing two implementations on random queries. The UI is tested by
 sending it messages and looking at the result. The MCP server is tested through

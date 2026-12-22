@@ -4,11 +4,16 @@ import (
 	"bytes"
 	"context"
 	"flag"
+	"io"
 	"log"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/TsaH0/ouroboros/internal/engine"
+	"github.com/TsaH0/ouroboros/internal/store"
 )
 
 // The proxy used to bind inside a goroutine after the TUI had taken over the
@@ -77,5 +82,72 @@ func TestDefaultProxyAddressIsLocalOnly(t *testing.T) {
 		if got := exposureWarning(addr) != ""; got != exposed {
 			t.Errorf("exposureWarning(%q) warned = %v, want %v", addr, got, exposed)
 		}
+	}
+}
+
+func TestUpstreamAndAuthFlags(t *testing.T) {
+	t.Setenv(proxyAuthEnv, "")
+	parse := func(args ...string) *coreFlags {
+		t.Helper()
+		fs := flag.NewFlagSet("test", flag.ContinueOnError)
+		core := addCoreFlags(fs)
+		if err := fs.Parse(append(args, "--memory", "--no-extensions")); err != nil {
+			t.Fatal(err)
+		}
+		return core
+	}
+	build := func(core *coreFlags) (*engine.Engine, error) {
+		t.Helper()
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+		e, err := core.newEngine(context.Background(), store.NewMemoryStore(), t.Logf)
+		if err == nil {
+			t.Cleanup(e.Close)
+		}
+		return e, err
+	}
+	status := func(e *engine.Engine) int {
+		rec := httptest.NewRecorder()
+		e.Proxy.ServeHTTP(rec, httptest.NewRequest("GET", "http://127.0.0.1:1/", nil))
+		return rec.Code
+	}
+
+	core := parse("--insecure-upstream", "--proxy-auth", "me:secret")
+	e, err := build(core)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !e.Proxy.Options().InsecureUpstream || status(e) != http.StatusProxyAuthRequired {
+		t.Errorf("insecure %v, status %d", e.Proxy.Options().InsecureUpstream, status(e))
+	}
+	if w := strings.Join(core.warnings(":8080"), "\n"); !strings.Contains(w, "certificate") || strings.Contains(w, "--proxy-auth") {
+		t.Errorf("warnings: %s", w)
+	}
+	if w := strings.Join(parse().warnings(":8080"), "\n"); !strings.Contains(w, "--proxy-auth") {
+		t.Errorf("warnings without a password: %s", w)
+	}
+
+	t.Setenv(proxyAuthEnv, "me:secret")
+	if e, err = build(parse()); err != nil || status(e) != http.StatusProxyAuthRequired {
+		t.Errorf("credentials from the environment: %v", err)
+	}
+	t.Setenv(proxyAuthEnv, "")
+
+	for _, args := range [][]string{
+		{"--client-cert", "a.test=/nonexistent.pem"},
+		{"--proxy-auth", "nopassword"},
+		{"--proxy-auth", "a:b", "--invisible"},
+	} {
+		if _, err := build(parse(args...)); err == nil {
+			t.Errorf("%v accepted", args)
+		} else if strings.Contains(err.Error(), "nopassword") {
+			t.Errorf("the error shows the credentials: %v", err)
+		}
+	}
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	addCoreFlags(fs)
+	if fs.Parse([]string{"--client-cert", "nohost"}) == nil {
+		t.Error("a malformed --client-cert was accepted")
 	}
 }

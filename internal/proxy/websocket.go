@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -241,4 +242,44 @@ func copyFrame(src io.Reader, dst io.Writer, capture int) (*wsFrame, error) {
 	}
 	f.payload = buf
 	return f, nil
+}
+
+// Frame is a WebSocket frame. Payload is unmasked, and Truncated says that the
+// frame was longer than the capture limit.
+type Frame struct {
+	Opcode    int
+	Payload   []byte
+	Truncated bool
+}
+
+// ReadFrame reads one frame, keeping at most capture bytes of its payload.
+func ReadFrame(r io.Reader, capture int) (Frame, error) {
+	f, err := copyFrame(r, io.Discard, capture)
+	if err != nil {
+		return Frame{}, err
+	}
+	return Frame{Opcode: f.opcode, Payload: f.payload, Truncated: f.truncated}, nil
+}
+
+// WriteFrame writes a complete message as one frame, masked as frames from a
+// client must be.
+func WriteFrame(w io.Writer, opcode int, payload []byte) error {
+	buf := make([]byte, 0, 14+len(payload))
+	buf = append(buf, 0x80|byte(opcode&0x0f))
+	switch n := len(payload); {
+	case n < 126:
+		buf = append(buf, 0x80|byte(n))
+	case n < 1<<16:
+		buf = binary.BigEndian.AppendUint16(append(buf, 0x80|126), uint16(n))
+	default:
+		buf = binary.BigEndian.AppendUint64(append(buf, 0x80|127), uint64(n))
+	}
+	var key [4]byte
+	_, _ = rand.Read(key[:]) // never fails
+	buf = append(buf, key[:]...)
+	for i, b := range payload {
+		buf = append(buf, b^key[i%4])
+	}
+	_, err := w.Write(buf)
+	return err
 }

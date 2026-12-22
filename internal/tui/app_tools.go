@@ -227,7 +227,11 @@ func (m *AppModel) openWebSocketsFor(f *model.Flow) tea.Cmd {
 // empty.
 func (m *AppModel) openWebSockets(connID string) tea.Cmd {
 	v, cmd := m.focusOrOpen(is[*websocketsView], func() workspace.View {
-		return newWebsocketsView(m.store, m.nextViewID("websockets"))
+		v := newWebsocketsView(m.store, m.nextViewID("websockets"))
+		if m.eng != nil {
+			v.send = m.eng.Repeater.SendWebSocket
+		}
+		return v
 	})
 	return tea.Batch(cmd, v.(*websocketsView).show(connID))
 }

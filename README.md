@@ -59,11 +59,14 @@ The request appears in the History pane. Press `Enter` to open it, `r` to send i
 - Pauses requests and responses so you can edit, forward or drop them.
 - Rewrites traffic automatically with Match & Replace rules and [extensions](#extensions).
 - Can chain through another HTTP or SOCKS5 proxy, leave chosen hosts encrypted, and accept clients that don't know they are using a proxy.
+- Can show a client certificate to servers that ask for one, and require a password from its own clients.
 
 **Investigate**
 
 - **History** with a filter language: `host:api status:4xx method:POST body~"token" -ext:js`.
 - **Repeater** with tabs, send history, timing (DNS, connect, TLS, first byte) and an HTTP/2 switch.
+- **WebSocket** messages can be edited and sent again on a new connection.
+- **Viewers** for JSON, GraphQL, server-sent events, protobuf (no schema needed) and gRPC.
 - **[Fuzzer](#fuzzer)** that tries a list of payloads in one position of a request and shows which responses differ from the normal one.
 - **Decoder** for chained transforms (URL, HTML, Base64, hex, gzip, hashes, JWT), **Comparer** for diffs by line, word or byte, and **Sequencer** for token randomness.
 - **Target** builds a site map from your traffic, and **Logger** lists what the browser and the Repeater sent.
@@ -178,7 +181,7 @@ To pause responses as well, turn that on under `:options`. A message nobody deci
 | Decoder | `i` edit the input, `a` add a transform, `x` remove the last, `c` clear, `y` copy the result |
 | Comparer | `m` lines, words or bytes, `w` swap sides, `j`/`k` scroll |
 | Logger | `/` filter, with the same language as History |
-| WebSockets | `G` follow new messages, `x` text or hex, `a` this connection or all, `/` filter |
+| WebSockets | `G` follow new messages, `e` edit the message and send it on a new connection (`F5` or `Ctrl+J` sends, `Ctrl+T` switches between text and binary), `x` text, hex or protobuf, `a` this connection or all, `/` filter |
 | Match & Replace | `a` add, `space` turn on or off, `d` delete. A rule is `part \| match \| replace \| regex (y/n) \| comment`; to use a literal pipe in a rule, put a backslash before it |
 
 ## Fuzzer
@@ -227,10 +230,15 @@ ouroboros mcp [flags]         read-only MCP server
 | `--pass-through` | none | Comma-separated hosts to tunnel without decrypting, such as `*.apple.com` |
 | `--invisible` | off | Also accept clients that are not configured to use a proxy, routing them by `Host` header or TLS server name. Scope and `--pass-through` apply as usual |
 | `--invisible-port` | `443` | Upstream port for HTTPS clients of `--invisible` |
+| `--insecure-upstream` | off | Accept any server certificate, for example on a test server with a self-signed one |
+| `--client-cert` | none | Client certificate for a host, as `host=cert.pem,key.pem`. The host may be a pattern such as `*.example.com`. Repeat it for more |
+| `--proxy-auth` | none | Require `user:password` from clients of the proxy. Prefer `$OUROBOROS_PROXY_AUTH`, because other users can see command lines. Not possible with `--invisible` |
 | `--extensions` | `~/.config/ouroboros/extensions` | Where to load extensions from |
 | `--no-extensions` | off | Load no extensions |
 
-`--no-http2`, `--upstream-proxy` and `--pass-through` apply to one run. To keep such a setting, change it under `:options`.
+`--no-http2`, `--upstream-proxy` and `--pass-through` apply to one run. To keep such a setting, change it under `:options`. `--insecure-upstream`, `--client-cert` and `--proxy-auth` are never saved.
+
+The WebSocket editor starts a fresh connection, so messages the original one sent first, such as a login, are not repeated. Binary messages are edited as hex.
 
 Two flags do one job and exit: `--install-ca` prints the CA certificate, and `--install-skill` installs the [Advisor skill](#agents-without-mcp).
 
@@ -387,14 +395,14 @@ What to expect from the proxy:
 - **Unchanged responses are passed on byte for byte.** Rules, extensions, the scanner and search see compressed bodies decompressed.
 - **Large bodies are delivered in full.** History keeps the first 10 MiB of each and tags the flow as truncated.
 - **Live streams arrive as they are sent** (server-sent events, gRPC server streaming, NDJSON). They are never paused, and rules can change only their headers. gRPC client and bidirectional streaming are not supported.
-- **Every tool uses the upstream proxy**, including the Repeater. The external Recon programs do not.
+- **Every tool uses the upstream proxy and TLS settings**, including the Repeater. The external Recon programs do not.
 
 The [study guide](docs/study/README.md) explains the design in depth, from first principles to the bugs found along the way.
 
 ## Safety and privacy
 
 - **Scope decides what is decrypted.** HTTPS to a host that is not in scope is tunnelled unread. Plain HTTP is always recorded.
-- **Tools respect the scope.** The Repeater and Recon ask before they contact a host outside it, Repeater redirects stop at its edge, and a paused request cannot be edited to leave it.
+- **Tools respect the scope.** The Repeater, the WebSocket editor and Recon ask before they contact a host outside it, Repeater redirects stop at its edge, and a paused request cannot be edited to leave it.
 - **The Fuzzer is stricter.** It only contacts hosts that a scope rule names, checks every request and redirect, and has no override. The default rule for every host does not count.
 - **Broken rules fail closed.** Invalid rules are rejected. If a stored rule is damaged, nothing counts as in scope until you fix it.
 - **Captured traffic contains secrets.** The database holds cookies, tokens and bodies unencrypted. Only your user can read a new database; look after any copies.

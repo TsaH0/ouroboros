@@ -48,6 +48,7 @@ internal/
   session             refresh a login before a request
   store, blob, query  SQLite and in-memory storage, compression, the filter language
   httpenc             undo gzip, deflate and zstd
+  decode              make GraphQL, event streams, protobuf and gRPC readable
   engine              owns all of the above and wires them together
   audit               passive scanner
   report              findings as HTML, Markdown, SARIF or JSON, without credentials

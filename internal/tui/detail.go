@@ -354,7 +354,7 @@ func renderMessage(m *model.Message, isRequest bool, mode viewMode) string {
 			m = &head
 		}
 	}
-	opts := bodyOptions{pretty: true, limit: viewerBodyLimit}
+	opts := bodyOptions{pretty: mode == viewPretty, limit: viewerBodyLimit}
 	if isRequest {
 		return renderRequestBlock(m, opts)
 	}

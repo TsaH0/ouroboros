@@ -130,7 +130,29 @@ func (v *settingsView) options() []optionRow {
 		{"Upstream proxy", redactURL(o.UpstreamProxy), func(v *settingsView) tea.Cmd {
 			return v.edit("upstream", o.UpstreamProxy, "socks5://127.0.0.1:9050 or http://user:pass@host:3128")
 		}},
+		{"Verify server certificates", onOff(!o.InsecureUpstream), func(v *settingsView) tea.Cmd {
+			o.InsecureUpstream = !o.InsecureUpstream
+			v.saveProxy(o)
+			if v.err != "" {
+				return nil
+			}
+			if o.InsecureUpstream {
+				return toast("● Server certificates are NOT verified for this run")
+			}
+			return toast("✓ Server certificates are verified")
+		}},
+		{"Client certificates", clientCertHosts(o.ClientCerts), func(*settingsView) tea.Cmd {
+			return toast("Start with --client-cert host=cert.pem,key.pem to add one")
+		}},
 	}
+}
+
+func clientCertHosts(certs []proxy.ClientCert) string {
+	hosts := make([]string, len(certs))
+	for i, c := range certs {
+		hosts[i] = sanitizeForTUI(c.Host)
+	}
+	return strings.Join(hosts, ", ")
 }
 
 func (v *settingsView) edit(kind, value, placeholder string) tea.Cmd {

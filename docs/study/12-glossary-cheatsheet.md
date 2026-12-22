@@ -49,9 +49,9 @@ Say these four sentences while drawing:
 
 | What | Number |
 |---|---|
-| Code | about 27,000 lines, plus 12,000 lines of tests |
-| Tests | 416 test functions in 31 of 36 packages |
-| Commits | 54, from 2026-08-06 to 2026-12-22 |
+| Code | about 28,500 lines, plus 13,300 lines of tests |
+| Tests | 450 test functions in 32 of 37 packages |
+| Commits | 55, from 2026-08-06 to 2026-12-22 |
 | Listener | `127.0.0.1:8080` |
 | Kept per body, per WebSocket message | 10 MiB, 1 MiB |
 | Pause before dropping | 5 minutes |
@@ -61,6 +61,7 @@ Say these four sentences while drawing:
 | Upstream connections | 100 idle, 10 per host, closed after 90 s |
 | Repeater | 30 s, 10 MiB, 10 redirects |
 | Fuzzer | 10 requests/s, 5 workers (max. 500 and 32); 3 baseline requests; 64 MiB of responses kept |
+| WebSocket resend | 5 s for the first reply, 1 s of silence, 10 s in all, 200 replies |
 | Scanner | 10 checks, 2 workers, queue of 4,096 |
 | History, memory store, Logger | 5,000, 10,000 and 10,000 flows |
 | Preview, viewer, unpacked for display | 8 KiB, 256 KiB, 1 MiB |
@@ -148,7 +149,9 @@ Say these four sentences while drawing:
 | CONNECT, tunnels, waiting | `internal/proxy/proxy.go` |
 | Inside TLS, HTTP/2 | `internal/proxy/mitm.go` |
 | CA and certificates | `internal/proxy/ca.go`, `signer.go` |
-| WebSockets | `internal/proxy/websocket.go` |
+| WebSockets | `internal/proxy/websocket.go`, `internal/repeater/websocket.go` |
+| Upstream TLS, proxy password | `internal/proxy/upstream_tls.go`, `auth.go` |
+| Body viewers | `internal/decode/` |
 | Scope | `internal/scope/matcher.go`, `manager.go` |
 | Database | `internal/store/sqlite.go`, `sqlite_flows.go` |
 | Filter language | `internal/query/` |
