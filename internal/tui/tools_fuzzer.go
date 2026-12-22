@@ -42,8 +42,8 @@ func fuzzTick() tea.Cmd {
 	return tea.Tick(250*time.Millisecond, func(time.Time) tea.Msg { return fuzzTickMsg{} })
 }
 
-// fuzzOpenMsg shows an exchange in the flow viewer.
-type fuzzOpenMsg struct{ flow *model.Flow }
+// openFlowMsg shows an exchange in the flow viewer.
+type openFlowMsg struct{ flow *model.Flow }
 
 // fuzzCompareMsg puts two responses into the Comparer.
 type fuzzCompareMsg struct{ baseline, flow *model.Flow }
@@ -490,7 +490,7 @@ func (v *fuzzerView) rowKey(k string) tea.Cmd {
 	}
 	switch k {
 	case "enter":
-		return func() tea.Msg { return fuzzOpenMsg{f} }
+		return func() tea.Msg { return openFlowMsg{f} }
 	case "c":
 		_, base := v.attack.Baseline()
 		return func() tea.Msg { return fuzzCompareMsg{baseline: base, flow: f} }

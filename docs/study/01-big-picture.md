@@ -50,6 +50,7 @@ internal/
   httpenc             undo gzip, deflate and zstd
   engine              owns all of the above and wires them together
   audit               passive scanner
+  report              findings as HTML, Markdown, SARIF or JSON, without credentials
   fuzzer              try many payloads in one position of a request
   repeater, recon     replay requests; run external discovery tools
   sitemap, logger     views built from finished flows

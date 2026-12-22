@@ -35,15 +35,16 @@ follow-up questions. Practice against local test servers and made-up data.
 | 13 | [The MCP server](13-mcp-server.md) | Letting an AI agent query the traffic safely |
 | 14 | [Design lab](14-interview-readiness-and-design-lab.md) | Exercises that test whether you really understand it |
 | 15 | [The fuzzer](15-fuzzer.md) | Rate limits, backpressure, cancellation, and telling odd responses from normal ones |
+| 16 | [Reports and CI](16-reports-and-ci.md) | SARIF, removing credentials, and escaping text an attacker wrote |
 
 ## Facts to have at your fingertips
 
 - **What it is:** an intercepting HTTP/HTTPS proxy for security testing, with
   a terminal UI, written in Go. Think of a small Burp Suite or Caido that
   runs over SSH.
-- **Size:** about 26,000 lines of Go plus 12,000 lines of tests, in 35
-  packages, with 402 test functions.
-- **History:** 52 commits. The first ones date from 2026-08-06, under the
+- **Size:** about 27,000 lines of Go plus 12,000 lines of tests, in 36
+  packages, with 416 test functions.
+- **History:** 54 commits. The first ones date from 2026-08-06, under the
   name **Sentinel**; it became Ouroboros a day later. Large rounds of work
   followed on 2026-12-02 and from 2026-12-19 to 2026-12-22.
 - **Stack:** Go 1.26. Bubble Tea, Bubbles and Lip Gloss v2 for the UI,

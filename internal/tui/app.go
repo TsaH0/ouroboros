@@ -140,7 +140,7 @@ func (m *AppModel) Update(mgs tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(m.updatePanes(v), toolTick())
 	case fuzzTickMsg:
 		return m, m.fuzz.tick() // also while its pane is closed
-	case fuzzOpenMsg:
+	case openFlowMsg:
 		detail := NewDetailModel(v.flow, m.width, m.height)
 		return m, m.openFloating(&detailView{DetailModel: &detail, id: m.nextViewID("detail")})
 	case fuzzCompareMsg:

@@ -187,6 +187,13 @@ var helpSections = []helpSection{
 		{"[ ] t X", "Repeater tabs: previous / next / new / close"},
 		{"< > H", "Repeater: step through send history / toggle HTTP/2"},
 	}},
+	{"Issues (5)", [][2]string{
+		{"/", "Filter by text, host:… or status:open|confirmed|fp"},
+		{"s", "Minimum severity"},
+		{"enter / n", "Open the flow / write a note"},
+		{"c / x / o", "Confirm / false positive / reopen"},
+		{"e", "Export the shown issues as a report"},
+	}},
 	{"Fuzzer (^s f, or :fuzzer)", [][2]string{
 		{"m / M", "Mark the next value / remove the mark (ctrl+t types § while editing)"},
 		{"enter / F5", "Start, after asking"},

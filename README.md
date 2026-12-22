@@ -126,7 +126,7 @@ Press `?` in the app for the full list.
 | `N` / `P` | New project / switch project |
 | `Ctrl+C` | Quit |
 
-The palette also opens tools that have no number: `fuzzer`, `recon`, `sequencer`, `websockets`, `match-replace`, `options` and `extensions`. These commands work as in Vim: `:w name` saves the scope rules as a project, `:e name` loads one, `:ls` lists them, `:clear` clears the screen, `:wipe` deletes the stored history after asking, and `:q` quits.
+The palette also opens tools that have no number: `report`, `fuzzer`, `recon`, `sequencer`, `websockets`, `match-replace`, `options` and `extensions`. These commands work as in Vim: `:w name` saves the scope rules as a project, `:e name` loads one, `:ls` lists them, `:clear` clears the screen, `:wipe` deletes the stored history after asking, and `:q` quits.
 
 ### History
 
@@ -173,7 +173,7 @@ To pause responses as well, turn that on under `:options`. A message nobody deci
 | Where | Keys |
 |---|---|
 | Target | `Enter` or `l` expand, `h` collapse, `/` filter. Dimmed entries were discovered but never requested; `⚑n` counts issues |
-| Issues | `s` minimum severity, `c` confirm, `x` false positive, `o` reopen |
+| Issues | `Enter` open the flow, `/` filter by text, `host:shop` or `status:open` (`confirmed`, `fp`), `s` minimum severity, `c` confirm, `x` false positive, `o` reopen, `n` note, `e` export a [report](#reports) |
 | Fuzzer | `m` mark the next value, `Enter` start, `Space` pause, `x` stop, `o` sort, `d` only different, `c` compare with the normal response, `S` save. See [Fuzzer](#fuzzer) |
 | Decoder | `i` edit the input, `a` add a transform, `x` remove the last, `c` clear, `y` copy the result |
 | Comparer | `m` lines, words or bytes, `w` swap sides, `j`/`k` scroll |
@@ -239,10 +239,57 @@ Two flags do one job and exit: `--install-ca` prints the CA certificate, and `--
 `ouroboros headless` runs the proxy and the passive scanner without the UI. Send your integration tests through it and let the exit status decide the build:
 
 ```sh
-ouroboros headless --duration 10m --findings-json findings.json --fail-on medium
+ouroboros headless --memory --duration 10m --report-out report.html --fail-on medium
 ```
 
-The command exits with status 1 if there is a finding of medium severity or higher. Findings you marked as false positives don't count.
+| Flag | Meaning |
+|---|---|
+| `--duration` | Stop after this time. Without it, the run ends at `Ctrl+C` or `SIGTERM` |
+| `--report-out` | Write a [report](#reports) at the end. Repeat it for several files |
+| `--report-format` | `html`, `markdown`, `sarif` or `json`, if the file extension doesn't say |
+| `--fail-on` | Exit with status 1 if there is a finding of this severity or higher: `info`, `low`, `medium`, `high` or `critical`. False positives don't count |
+| `--findings-json` | Write the findings exactly as stored. **URLs in it may contain credentials** |
+
+`--memory` starts each run empty. Without it, findings from earlier runs in the same database are reported too.
+
+### Reports
+
+A report is meant to be shared. Export one with `e` in the Issues workspace, which writes the issues you currently see, or with `--report-out`.
+
+| File | For |
+|---|---|
+| `.html` | People. One file, no scripts, prints well |
+| `.md` | Issue trackers and pull requests |
+| `.sarif` | GitHub code scanning and other tools that read SARIF 2.1.0 |
+| `.json` | Your own scripts |
+
+Credentials are removed from every report: cookies, authorization values, keys, tokens, and URL parameters with telling names. This works by pattern, so read a report before you publish it. False positives are left out and counted. The Issues workspace never replaces an existing file; `--report-out` does.
+
+To see findings in the Security tab of a GitHub repository, upload the SARIF file:
+
+```yaml
+permissions:
+  contents: read
+  security-events: write
+steps:
+  - uses: actions/checkout@v7
+  - name: Test through Ouroboros
+    run: |
+      ouroboros headless --memory --report-out ouroboros.sarif --fail-on medium & proxy=$!
+      sleep 2
+      tests=0
+      HTTP_PROXY=http://127.0.0.1:8080 ./run-tests.sh || tests=$?
+      kill $proxy
+      wait $proxy    # fails the step if --fail-on found something
+      exit $tests
+  - uses: github/codeql-action/upload-sarif@v4
+    if: always()
+    with:
+      sarif_file: ouroboros.sarif
+      category: ouroboros
+```
+
+Findings belong to URLs, not to files, so each alert is listed under a path such as `shop.test/orders` and shows no source code. HTTPS tests also have to trust the [Ouroboros CA](#https-setup).
 
 ## Extensions
 

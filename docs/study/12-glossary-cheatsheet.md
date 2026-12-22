@@ -49,9 +49,9 @@ Say these four sentences while drawing:
 
 | What | Number |
 |---|---|
-| Code | about 26,000 lines, plus 12,000 lines of tests |
-| Tests | 402 test functions in 30 of 35 packages |
-| Commits | 52, from 2026-08-06 to 2026-12-22 |
+| Code | about 27,000 lines, plus 12,000 lines of tests |
+| Tests | 416 test functions in 31 of 36 packages |
+| Commits | 54, from 2026-08-06 to 2026-12-22 |
 | Listener | `127.0.0.1:8080` |
 | Kept per body, per WebSocket message | 10 MiB, 1 MiB |
 | Pause before dropping | 5 minutes |
@@ -136,6 +136,7 @@ Say these four sentences while drawing:
 | **Argument injection** | Input that a program mistakes for an option |
 | **Prompt injection** | Instructions for an AI, hidden in data |
 | **MCP** | A standard way to give AI applications tools and data |
+| **SARIF** | A standard JSON format for the results of analysis tools |
 | **Redaction** | Replacing secrets before showing data |
 
 ### Where to find it in the code
@@ -154,6 +155,7 @@ Say these four sentences while drawing:
 | Events | `internal/bus/bus.go`, `internal/tui/bridge.go` |
 | UI root and keys | `internal/tui/app.go`, `app_keys.go` |
 | Safe display | `internal/tui/httpfmt.go` |
+| Reports | `internal/report/report.go`, `redact.go`, `sarif.go` |
 | Fuzzer | `internal/fuzzer/attack.go`, `compare.go`, `template.go` |
 | Scanner | `internal/audit/audit.go`, `checks.go` |
 | MCP server | `internal/mcpserver/` |

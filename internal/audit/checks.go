@@ -285,6 +285,14 @@ func checkSecrets(f *model.Flow) []model.Finding {
 	return out
 }
 
+// RedactSecrets shortens everything in text that checkSecrets would report.
+func RedactSecrets(text string) string {
+	for _, p := range secretPatterns {
+		text = p.re.ReplaceAllStringFunc(text, redact)
+	}
+	return text
+}
+
 // redact keeps a recognisable prefix of a secret without storing it whole.
 func redact(s string) string {
 	if len(s) <= 10 {

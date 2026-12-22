@@ -41,8 +41,18 @@ func (m *AppModel) openRepeaterTabs() (*repeaterTabsView, tea.Cmd) {
 	return v.(*repeaterTabsView), cmd
 }
 
+func (m *AppModel) focusIssues() (*issuesView, tea.Cmd) {
+	v, cmd := m.focusOrOpen(is[*issuesView], func() workspace.View { return newIssuesView(m.store, m.nextViewID("issues")) })
+	return v.(*issuesView), cmd
+}
+
+func (m *AppModel) openReport() tea.Cmd {
+	v, cmd := m.focusIssues()
+	return tea.Batch(cmd, v.promptReport())
+}
+
 func (m *AppModel) openIssues() tea.Cmd {
-	_, cmd := m.focusOrOpen(is[*issuesView], func() workspace.View { return newIssuesView(m.store, m.nextViewID("issues")) })
+	_, cmd := m.focusIssues()
 	return cmd
 }
 

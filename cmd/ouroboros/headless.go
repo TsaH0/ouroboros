@@ -9,12 +9,14 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
 	"github.com/TsaH0/ouroboros/internal/bus"
 	"github.com/TsaH0/ouroboros/internal/model"
 	"github.com/TsaH0/ouroboros/internal/msg"
+	"github.com/TsaH0/ouroboros/internal/report"
 	"github.com/TsaH0/ouroboros/internal/store"
 )
 
@@ -24,8 +26,9 @@ Run the engine without the TUI: the proxy records traffic and the passive
 scanner raises findings (printed to stderr as they appear). Point a browser,
 test suite or crawler at the proxy; stop with Ctrl+C or --duration.
 
-For CI: --findings-json writes every finding on exit and --fail-on makes
-the exit status 1 when an open finding at or above that severity exists.
+For CI: --report-out writes a report on exit, without credentials, and
+--fail-on makes the exit status 1 when a finding at or above that severity
+exists that is not marked as a false positive.
 
 Flags:
 `
@@ -36,7 +39,9 @@ func runHeadless(args []string) int {
 	fs.Usage = func() { fmt.Fprint(os.Stderr, headlessUsage); fs.PrintDefaults() }
 	core := addCoreFlags(fs)
 	duration := fs.Duration("duration", 0, "Stop after this long (0 = until interrupted)")
-	findingsJSON := fs.String("findings-json", "", "Write all findings as JSON to this file on exit")
+	findingsJSON := fs.String("findings-json", "", "Write all findings as stored, as JSON, to this file on exit")
+	var reports reportFlags
+	reports.add(fs)
 	failOn := fs.String("fail-on", "", "Exit 1 if an open finding of this severity or higher exists (info|low|medium|high|critical)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -46,6 +51,11 @@ func runHeadless(args []string) int {
 	}
 	if *failOn != "" && model.Severity(*failOn).Rank() == 0 && *failOn != string(model.SeverityInfo) {
 		fmt.Fprintf(os.Stderr, "error: unknown severity %q\n", *failOn)
+		return 2
+	}
+
+	if err := reports.check(); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 2
 	}
 
@@ -72,7 +82,7 @@ func runHeadless(args []string) int {
 
 	stopPrint := bus.Handle(eng.Bus, 1024, func(e msg.FindingRaised) {
 		f := e.Finding
-		logger.Printf("[%s] %s — %s %s", f.Severity, f.Title, f.Host, f.Evidence)
+		logger.Printf("[%s] %s — %s %s", f.Severity, report.Line(f.Title), report.Line(f.Host), report.Line(f.Evidence))
 	})
 	srv, err := startProxy(*core.proxyAddr, eng.Proxy, logger, core.listenerWrap(eng.Proxy))
 	if err != nil {
@@ -111,9 +121,64 @@ func runHeadless(args []string) int {
 			return 1
 		}
 	}
+	if err := reports.write(findings); err != nil {
+		fmt.Fprintf(os.Stderr, "error: write report: %v\n", err)
+		return 1
+	}
 	scanned, dropped := eng.Audit.Stats()
 	logger.Printf("scanned %d flows (%d skipped: queue full), %d findings", scanned, dropped, len(findings))
 	return exitCodeFor(findings, *failOn)
+}
+
+// reportFlags are the reports to write on exit.
+type reportFlags struct {
+	paths   []string
+	format  string
+	formats []report.Format // of paths, set by check
+}
+
+func (r *reportFlags) add(fs *flag.FlagSet) {
+	fs.Func("report-out", "Write a report without credentials to this file on exit: .html, .md, .sarif or .json (repeatable)", func(path string) error {
+		if path == "" {
+			return errors.New("empty file name")
+		}
+		r.paths = append(r.paths, path)
+		return nil
+	})
+	fs.StringVar(&r.format, "report-format", "", "Format of --report-out if its extension does not tell ("+report.Formats+")")
+}
+
+// check finds mistakes before the run rather than after it.
+func (r *reportFlags) check() error {
+	if r.format != "" && len(r.paths) == 0 {
+		return errors.New("--report-format needs --report-out")
+	}
+	r.formats = nil
+	for _, path := range r.paths {
+		format, err := report.FormatOf(path)
+		if r.format != "" {
+			format, err = report.ParseFormat(r.format)
+		}
+		if err != nil {
+			return err
+		}
+		if st, err := os.Stat(filepath.Dir(path)); err != nil {
+			return fmt.Errorf("--report-out: %w", err)
+		} else if !st.IsDir() {
+			return fmt.Errorf("--report-out: %s is not a directory", filepath.Dir(path))
+		}
+		r.formats = append(r.formats, format)
+	}
+	return nil
+}
+
+func (r *reportFlags) write(findings []*model.Finding) error {
+	rep := report.New(findings, time.Now())
+	var errs []error
+	for i, path := range r.paths {
+		errs = append(errs, rep.WriteFile(path, r.formats[i], true))
+	}
+	return errors.Join(errs...)
 }
 
 // exitCodeFor is 1 when an open finding reaches the threshold.
