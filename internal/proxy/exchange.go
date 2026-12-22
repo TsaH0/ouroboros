@@ -321,30 +321,8 @@ func (p *Proxy) exchange(in *inbound, out sink) bool {
 	preq := &Request{Method: r.Method, URL: target, Header: in.headers(target), Body: reqBody, Truncated: reqTruncated}
 	p.runRequestHooks(in.ctx, flow, preq)
 
-	if p.shouldIntercept(flow) {
-		flow.State = model.FlowIntercepted
-		p.saveFlow(flow)
-		result, reason := waitFor(in.ctx, p, &p.interceptCh, flow.ID, InterceptResult{Action: "drop"},
-			msg.InterceptionRequired{FlowID: flow.ID})
-		if result.Action == "drop" {
-			flow.State = model.FlowDropped
-			flow.Error = reason
-			p.finalizeFlow(flow)
-			if reason == "intercept timeout" {
-				out.writeError(http.StatusGatewayTimeout, "intercept timeout")
-			} else {
-				out.writeError(http.StatusForbidden, "intercepted and dropped")
-			}
-			return false
-		}
-		if e := result.Edited; e != nil {
-			if err := p.applyRequestEdits(flow, preq, e); err != nil {
-				p.failFlow(flow, err.Error())
-				out.writeError(http.StatusForbidden, "edited request refused: "+err.Error())
-				return false
-			}
-		}
-		flow.State = model.FlowPending
+	if !p.holdRequest(in.ctx, flow, preq, out) {
+		return false
 	}
 
 	// The body may have been edited, so its length comes from the bytes
@@ -467,9 +445,43 @@ func (p *Proxy) exchange(in *inbound, out sink) bool {
 		}
 		p.mustWrite(out, rep)
 	}
-	// Bytes of an upload nobody read are still on the wire. The transport may
-	// even be reading them, so the connection cannot carry another request.
-	return err == nil && (streamed == nil || streamed.done.Load())
+	// Bytes of an upload nobody read are still on the wire: the server answered
+	// early, or the user replaced the body. The transport may even be reading
+	// them, so the connection cannot carry another request.
+	return err == nil && (!reqTruncated || streamed != nil && streamed.done.Load())
+}
+
+// holdRequest pauses a request that an intercept rule matches until the user
+// decides, and applies the edits. It reports whether the request may be sent;
+// when not, it has recorded the flow and answered the client.
+func (p *Proxy) holdRequest(ctx context.Context, flow *model.Flow, preq *Request, out sink) bool {
+	if !p.shouldIntercept(flow) {
+		return true
+	}
+	flow.State = model.FlowIntercepted
+	p.saveFlow(flow)
+	result, reason := waitFor(ctx, p, &p.interceptCh, flow.ID, InterceptResult{Action: "drop"},
+		msg.InterceptionRequired{FlowID: flow.ID})
+	if result.Action == "drop" {
+		flow.State = model.FlowDropped
+		flow.Error = reason
+		p.finalizeFlow(flow)
+		if reason == "intercept timeout" {
+			out.writeError(http.StatusGatewayTimeout, "intercept timeout")
+		} else {
+			out.writeError(http.StatusForbidden, "intercepted and dropped")
+		}
+		return false
+	}
+	if e := result.Edited; e != nil {
+		if err := p.applyRequestEdits(flow, preq, e); err != nil {
+			p.failFlow(flow, err.Error())
+			out.writeError(http.StatusForbidden, "edited request refused: "+err.Error())
+			return false
+		}
+	}
+	flow.State = model.FlowPending
+	return true
 }
 
 // mustWrite sends r and aborts the client's connection when that fails half

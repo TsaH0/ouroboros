@@ -97,11 +97,30 @@ type cached struct {
 	at    time.Time
 }
 
+// macroRun is a macro in progress. value and err are set before done closes.
+type macroRun struct {
+	done  chan struct{}
+	value string
+	err   error
+}
+
+// ruleSet is one installed list of rules with the values they produced, keyed
+// by rule index. Handler.Set starts a new one, so a macro that is still running
+// for the previous rules cannot fill the new cache.
+type ruleSet struct {
+	rules []Rule // not modified once installed
+	cache map[int]cached
+	runs  map[int]*macroRun
+}
+
+func newRuleSet(rules []Rule) *ruleSet {
+	return &ruleSet{rules: rules, cache: map[int]cached{}, runs: map[int]*macroRun{}}
+}
+
 // Handler applies the rules. Safe for concurrent use.
 type Handler struct {
-	mu     sync.Mutex
-	rules  []Rule
-	cache  map[string]cached
+	mu     sync.Mutex // guards set and the maps in it
+	set    *ruleSet
 	client *http.Client
 	now    func() time.Time
 }
@@ -112,7 +131,7 @@ func New(client *http.Client) *Handler {
 	if client == nil {
 		client = NewClient(nil)
 	}
-	return &Handler{cache: map[string]cached{}, client: client, now: time.Now}
+	return &Handler{set: newRuleSet(nil), client: client, now: time.Now}
 }
 
 // NewClient returns a macro client that sends through the proxy that proxyFor
@@ -138,8 +157,7 @@ func (h *Handler) Set(rules []Rule) error {
 		out[i] = r
 	}
 	h.mu.Lock()
-	h.rules = out
-	h.cache = map[string]cached{}
+	h.set = newRuleSet(out)
 	h.mu.Unlock()
 	return nil
 }
@@ -148,18 +166,50 @@ func (h *Handler) Set(rules []Rule) error {
 func (h *Handler) Rules() []Rule {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return append([]Rule(nil), h.rules...)
+	return append([]Rule(nil), h.set.rules...)
 }
 
-func (h *Handler) value(ctx context.Context, r *Rule) (string, error) {
-	key := r.ID + "|" + r.Name
+// value returns the value of rule i of set: the cached one, or a fresh one from
+// its macro. Requests that need the same value at once share one macro run,
+// because a login may invalidate the token an earlier login returned.
+func (h *Handler) value(ctx context.Context, set *ruleSet, i int) (string, error) {
+	r := &set.rules[i]
+	if r.TTL <= 0 {
+		return h.runMacro(ctx, r)
+	}
 	h.mu.Lock()
-	if c, ok := h.cache[key]; ok && r.TTL > 0 && h.now().Sub(c.at) < r.TTL {
+	if c, ok := set.cache[i]; ok && h.now().Sub(c.at) < r.TTL {
 		h.mu.Unlock()
 		return c.value, nil
 	}
+	run := set.runs[i]
+	if run == nil {
+		run = &macroRun{done: make(chan struct{})}
+		set.runs[i] = run
+		// Not tied to this request, which may be cancelled while others
+		// wait. The client's timeout bounds it.
+		go func() {
+			run.value, run.err = h.runMacro(context.WithoutCancel(ctx), r)
+			h.mu.Lock()
+			if run.err == nil {
+				set.cache[i] = cached{value: run.value, at: h.now()}
+			}
+			delete(set.runs, i)
+			h.mu.Unlock()
+			close(run.done)
+		}()
+	}
 	h.mu.Unlock()
+	select {
+	case <-run.done:
+		return run.value, run.err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
 
+// runMacro sends the macro request of r and extracts the value.
+func (h *Handler) runMacro(ctx context.Context, r *Rule) (string, error) {
 	method := r.MacroMethod
 	if method == "" {
 		method = http.MethodGet
@@ -192,26 +242,21 @@ func (h *Handler) value(ctx context.Context, r *Rule) (string, error) {
 	if len(m) < 2 {
 		return "", fmt.Errorf("macro response did not match %q", r.Extract)
 	}
-	h.mu.Lock()
-	h.cache[key] = cached{value: m[1], at: h.now()}
-	h.mu.Unlock()
 	return m[1], nil
 }
 
 // Apply runs every matching rule against an outgoing request.
 func (h *Handler) Apply(ctx context.Context, r *proxy.Request) error {
+	h.mu.Lock()
+	set := h.set
+	h.mu.Unlock()
 	var errs []error
-	for _, rule := range h.Rules() {
+	for i := range set.rules {
+		rule := &set.rules[i] // compiled by Set when enabled
 		if !rule.Enabled || !rule.matchesHost(r.URL.Host) {
 			continue
 		}
-		if rule.re == nil {
-			if err := rule.compile(); err != nil {
-				errs = append(errs, err)
-				continue
-			}
-		}
-		v, err := h.value(ctx, &rule)
+		v, err := h.value(ctx, set, i)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", rule.Name, err))
 			continue

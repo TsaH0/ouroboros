@@ -195,7 +195,8 @@ ouroboros mcp [flags]         read-only MCP server
 | `--no-http2` | off | Do not offer HTTP/2 to clients |
 | `--upstream-proxy` | none | Send everything on through an `http://`, `https://`, `socks5://` or `socks5h://` proxy |
 | `--pass-through` | none | Comma-separated hosts to tunnel without decrypting, such as `*.apple.com` |
-| `--invisible` | off | Also accept clients that are not configured to use a proxy, routing them by `Host` header or TLS server name. HTTPS from such clients is decrypted whatever the scope says |
+| `--invisible` | off | Also accept clients that are not configured to use a proxy, routing them by `Host` header or TLS server name. Scope and `--pass-through` apply as usual |
+| `--invisible-port` | `443` | Upstream port for HTTPS clients of `--invisible` |
 | `--extensions` | `~/.config/ouroboros/extensions` | Where to load extensions from |
 | `--no-extensions` | off | Load no extensions |
 
@@ -314,7 +315,7 @@ The [study guide](docs/study/README.md) explains the design in depth, from first
 
 ## Safety and privacy
 
-- **Scope decides what is decrypted.** HTTPS to a host that is not in scope is tunnelled unread, except with `--invisible`. Plain HTTP is always recorded.
+- **Scope decides what is decrypted.** HTTPS to a host that is not in scope is tunnelled unread. Plain HTTP is always recorded.
 - **Tools respect the scope.** The Repeater and Recon ask before they contact a host outside it, Repeater redirects stop at its edge, and a paused request cannot be edited to leave it.
 - **Broken rules fail closed.** Invalid rules are rejected. If a stored rule is damaged, nothing counts as in scope until you fix it.
 - **Captured traffic contains secrets.** The database holds cookies, tokens and bodies unencrypted. Only your user can read a new database; look after any copies.

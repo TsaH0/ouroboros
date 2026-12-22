@@ -59,7 +59,7 @@ func TestBuiltinChecksFire(t *testing.T) {
 func TestCleanResponseRaisesNothingAndSameSiteCORSIsQuiet(t *testing.T) {
 	e := New(store.NewMemoryStore(), nil)
 	f := mk("https", "https://app.example.com/api", map[string][]string{"Origin": {"https://www.example.com"}},
-		map[string][]string{"Content-Type": {"application/json"}, "Access-Control-Allow-Origin": {"https://www.example.com"}, "Access-Control-Allow-Credentials": {"true"}}, `{"ok":true}`)
+		map[string][]string{"Content-Type": {"application/json"}, "X-Content-Type-Options": {"nosniff"}, "Strict-Transport-Security": {"max-age=1"}, "Access-Control-Allow-Origin": {"https://www.example.com"}, "Access-Control-Allow-Credentials": {"true"}}, `{"ok":true}`)
 	if got := e.Scan(context.Background(), f); len(got) != 0 {
 		t.Fatalf("unexpected findings: %+v", got[0])
 	}

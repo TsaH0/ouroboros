@@ -141,14 +141,15 @@ unless they are in scope. Two caveats:
 The project was called Sentinel at first. Renaming it moved the configuration
 directory, which would have created a new CA. Every browser that trusted the
 old one would have shown errors on every site. `LoadOrGenerateCA` therefore
-uses the old CA if it still exists, and copies it over (`7a4faa5`, guarded by
+copies the old CA when there is no new one yet (`7a4faa5`, guarded by
 `TestLoadOrGenerateCA_MigratesLegacySentinelCA`).
 
 The point for an interview: *a rename is a migration, and a trusted
 certificate is user data that lives on other machines.*
 
-A side effect: the old directory is checked on every start. As long as it
-exists, its CA wins, even if you deliberately created a new one.
+The first version copied it on *every* start, so a CA the user had replaced
+came back for as long as the old directory existed. A migration must run once
+(`TestLegacyCADoesNotReplaceTheCurrentOne`).
 
 ### What still defeats interception
 

@@ -2,6 +2,7 @@ package wayback
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -22,7 +23,7 @@ func (p *Provider) Run(ctx context.Context, target string) ([]recon.ReconFinding
 	}
 
 	out, err := r.Run(ctx, "waybackurls", []string{target})
-	if err != nil {
+	if err != nil && !errors.Is(err, recon.ErrOutputTruncated) {
 		return nil, fmt.Errorf("waybackurls: %w", err)
 	}
 
@@ -39,5 +40,5 @@ func (p *Provider) Run(ctx context.Context, target string) ([]recon.ReconFinding
 		})
 	}
 
-	return findings, nil
+	return findings, err // nil, or ErrOutputTruncated
 }

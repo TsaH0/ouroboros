@@ -93,7 +93,10 @@ func (t Term) sql() (string, []any, error) {
 			return "", nil, fmt.Errorf("%s~ needs at least %d characters", t.Field, MinTextLen)
 		}
 		switch t.Field {
-		case "body", "any":
+		case "body":
+			f, a := fts("req resp", t.Value)
+			return f, a, nil
+		case "any":
 			f, a := fts("url req resp", t.Value)
 			return f, a, nil
 		case "req":

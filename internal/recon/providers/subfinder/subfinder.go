@@ -2,6 +2,7 @@ package subfinder
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -22,7 +23,7 @@ func (p *Provider) Run(ctx context.Context, target string) ([]recon.ReconFinding
 	}
 
 	out, err := r.Run(ctx, "subfinder", []string{"-d", target, "-silent"})
-	if err != nil {
+	if err != nil && !errors.Is(err, recon.ErrOutputTruncated) {
 		return nil, fmt.Errorf("subfinder: %w", err)
 	}
 
@@ -39,5 +40,5 @@ func (p *Provider) Run(ctx context.Context, target string) ([]recon.ReconFinding
 		})
 	}
 
-	return findings, nil
+	return findings, err // nil, or ErrOutputTruncated
 }

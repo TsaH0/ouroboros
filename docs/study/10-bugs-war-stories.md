@@ -70,7 +70,7 @@ is a **test**.
 - **Symptom:** none, because it was noticed in time. Renaming Sentinel to
   Ouroboros moved the configuration directory. A new CA would have been
   created, and every browser would have rejected every site.
-- **Fix:** use the old CA if it exists, and copy it over.
+- **Fix:** copy the old CA when there is no new one yet.
 - **Guard:** `TestLoadOrGenerateCA_MigratesLegacySentinelCA`.
 - **Lesson:** user data includes what people installed *elsewhere* because of
   your program.

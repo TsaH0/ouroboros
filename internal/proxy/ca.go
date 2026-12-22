@@ -36,8 +36,8 @@ func CACertDir() (string, error) {
 
 // LoadOrGenerateCA loads an existing CA from disk or generates a new one.
 //
-// The legacy Sentinel path is checked first so upgrading after the product
-// rename preserves the CA already trusted by browsers and test clients.
+// A CA from before the product was renamed is copied when there is no current
+// one, so clients that trust it keep working. It never replaces a current CA.
 func LoadOrGenerateCA() (*CACert, error) {
 	dir, err := CACertDir()
 	if err != nil {
@@ -47,23 +47,6 @@ func LoadOrGenerateCA() (*CACert, error) {
 	certPath := filepath.Join(dir, "ca.pem")
 	keyPath := filepath.Join(dir, "ca-key.pem")
 
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return nil, err
-	}
-	legacyDir := filepath.Join(home, ".config", "sentinel")
-	legacyCertPath := filepath.Join(legacyDir, "ca.pem")
-	legacyKeyPath := filepath.Join(legacyDir, "ca-key.pem")
-
-	// Prefer the legacy CA when present. This preserves the trust anchor
-	// created before the rename, even if Ouroboros was started once already.
-	if ca, err := loadCAFromDisk(legacyCertPath, legacyKeyPath); err == nil {
-		if err := saveCAToDisk(ca, certPath, keyPath); err != nil {
-			return nil, fmt.Errorf("migrate legacy CA: %w", err)
-		}
-		return ca, nil
-	}
-
 	ca, err := loadCAFromDisk(certPath, keyPath)
 	if err == nil {
 		return ca, nil
@@ -72,6 +55,14 @@ func LoadOrGenerateCA() (*CACert, error) {
 	// would silently break every client that trusts it.
 	if fileExists(certPath) || fileExists(keyPath) {
 		return nil, fmt.Errorf("the CA in %s cannot be used: %w (restore ca.pem and ca-key.pem, or move both away to create a new CA)", dir, err)
+	}
+
+	legacyDir := filepath.Join(filepath.Dir(dir), "sentinel")
+	if ca, err := loadCAFromDisk(filepath.Join(legacyDir, "ca.pem"), filepath.Join(legacyDir, "ca-key.pem")); err == nil {
+		if err := saveCAToDisk(ca, certPath, keyPath); err != nil {
+			return nil, fmt.Errorf("migrate legacy CA: %w", err)
+		}
+		return ca, nil
 	}
 
 	ca, err = generateCA()

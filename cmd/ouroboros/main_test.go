@@ -43,6 +43,9 @@ func TestStartProxyServesAndLogsToTheGivenLogger(t *testing.T) {
 	}
 	defer srv.Shutdown(context.Background())
 
+	if srv.ReadHeaderTimeout <= 0 || srv.IdleTimeout <= 0 {
+		t.Error("a client that stops sending must not hold its connection forever")
+	}
 	if srv.ErrorLog == nil {
 		t.Fatal("server ErrorLog must be set so net/http never writes to the terminal")
 	}

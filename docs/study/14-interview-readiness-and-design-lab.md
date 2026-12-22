@@ -90,7 +90,7 @@ For each statement, say what is true and what is not. Then check the answers.
 |---|---|
 | "The store is thread-safe." | Its maps and slices are. A flow it returns is a pointer and not a copy, so callers must not change it. The proxy hands over a copy when saving, which keeps this safe. |
 | "WAL means nobody waits." | Readers in *other processes* don't block the writer. Inside the process, everything queues for one connection. |
-| "The scope protects other hosts." | It controls decryption and what the tools send. Plain HTTP and unopened tunnels still pass, and invisible mode decrypts without checking. |
+| "The scope protects other hosts." | It controls decryption and what the tools send. Plain HTTP and unopened tunnels still pass. |
 | "The matcher is atomic, so scope is enforced." | Atomic means that readers see complete rules. Whether a rule is *checked* depends on each place that sends something. |
 | "The MCP server is read-only." | It can't write to the database or use the network. The agent may have other tools. |
 | "Credentials are redacted." | Certain *headers* are. URLs and bodies are not. |

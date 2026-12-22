@@ -2,6 +2,7 @@ package audit
 
 import (
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -42,21 +43,43 @@ func BuiltinChecks() []Check {
 
 func header(m *model.Message, name string) string { return model.HeaderGet(m.Headers, name) }
 
+// headerValues returns every value of a header, however its name is spelled:
+// captured headers keep the case they were sent in.
 func headerValues(m *model.Message, name string) []string {
+	var out []string
 	for k, v := range m.Headers {
 		if strings.EqualFold(k, name) {
-			return v
+			out = append(out, v...)
 		}
 	}
-	return nil
+	return out
 }
 
 func isHTML(f *model.Flow) bool {
 	return strings.Contains(model.MIMEOf(f.Response.Headers), "html")
 }
 
+// isAPI reports whether the response is structured data for a program.
+func isAPI(f *model.Flow) bool {
+	mime := model.MIMEOf(f.Response.Headers)
+	return strings.HasSuffix(mime, "json") || mime == "application/xml" || mime == "text/xml"
+}
+
+// hasDirective reports whether any Content-Security-Policy sets directive.
+func hasDirective(policies []string, directive string) bool {
+	for _, p := range policies {
+		for _, d := range strings.FieldsFunc(p, func(r rune) bool { return r == ';' || r == ',' }) {
+			if f := strings.Fields(d); len(f) > 0 && strings.EqualFold(f[0], directive) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func checkSecurityHeaders(f *model.Flow) []model.Finding {
-	if !isHTML(f) || f.Response.StatusCode >= 300 && f.Response.StatusCode < 400 {
+	html := isHTML(f)
+	if !html && !isAPI(f) || f.Response.StatusCode >= 300 && f.Response.StatusCode < 400 {
 		return nil
 	}
 	var missing []string
@@ -66,11 +89,24 @@ func checkSecurityHeaders(f *model.Flow) []model.Finding {
 	if header(f.Response, "X-Content-Type-Options") == "" {
 		missing = append(missing, "X-Content-Type-Options")
 	}
-	csp := header(f.Response, "Content-Security-Policy")
-	if csp == "" {
+	if !html {
+		if len(missing) == 0 {
+			return nil
+		}
+		// One finding per host: every endpoint of an API has the same gap.
+		return []model.Finding{{
+			CheckID: "missing-security-headers:api", URL: f.Scheme + "://" + f.Host + "/",
+			Title: "Missing security headers on API responses", Severity: model.SeverityInfo, Confidence: model.ConfidenceCertain,
+			Evidence:    "missing: " + strings.Join(missing, ", ") + " (first seen on " + truncate(f.Request.URL, 200) + ")",
+			Detail:      "API responses lack headers that stop browsers from guessing the content type or falling back to cleartext HTTP.",
+			Remediation: "Set X-Content-Type-Options: nosniff and, over HTTPS, Strict-Transport-Security on every response.",
+		}}
+	}
+	csp := headerValues(f.Response, "Content-Security-Policy")
+	if len(csp) == 0 {
 		missing = append(missing, "Content-Security-Policy")
 	}
-	if header(f.Response, "X-Frame-Options") == "" && !strings.Contains(csp, "frame-ancestors") {
+	if header(f.Response, "X-Frame-Options") == "" && !hasDirective(csp, "frame-ancestors") {
 		missing = append(missing, "X-Frame-Options / CSP frame-ancestors")
 	}
 	if len(missing) == 0 {
@@ -202,22 +238,47 @@ var secretPatterns = []struct {
 	{"Generic secret assignment", "low", regexp.MustCompile(`(?i)["']?(api[_-]?key|secret|client[_-]?secret|access[_-]?token)["']?\s*[:=]\s*["'][A-Za-z0-9_\-/+=]{16,}["']`)},
 }
 
+// maxSecretScan bounds the part of a body searched for secrets. It is a
+// variable so that tests need not search megabytes.
+var maxSecretScan = 4 << 20
+
+// findInHeaders returns the first match of re in a header value. Location is
+// skipped: signed storage URLs carry an access key ID by design.
+func findInHeaders(re *regexp.Regexp, names []string, h map[string][]string) (name, match string) {
+	for _, name := range names {
+		if strings.EqualFold(name, "Location") {
+			continue
+		}
+		for _, v := range h[name] {
+			if m := re.FindString(v); m != "" {
+				return name, m
+			}
+		}
+	}
+	return "", ""
+}
+
 func checkSecrets(f *model.Flow) []model.Finding {
 	body := f.Response.Body
-	if len(body) == 0 || len(body) > 4<<20 {
-		return nil
+	if len(body) > maxSecretScan {
+		body = body[:maxSecretScan]
 	}
+	names := slices.Sorted(maps.Keys(f.Response.Headers))
 	var out []model.Finding
 	for _, p := range secretPatterns {
-		m := p.re.Find(body)
-		if m == nil {
+		where, evidence := "body", ""
+		if m := p.re.Find(body); m != nil {
+			evidence = redact(string(m))
+		} else if name, m := findInHeaders(p.re, names, f.Response.Headers); m != "" {
+			where, evidence = "headers", name+": "+redact(m)
+		} else {
 			continue
 		}
 		out = append(out, model.Finding{
 			CheckID: "secret-exposure:" + p.name, Title: p.name + " exposed in response",
 			Severity: model.Severity(p.sev), Confidence: model.ConfidenceTentative,
-			Evidence:    redact(string(m)),
-			Detail:      "A value matching the pattern of a " + p.name + " appears in the response body. Verify whether it is live and whether it belongs in client-side content.",
+			Evidence:    evidence,
+			Detail:      "A value matching the pattern of a " + p.name + " appears in the response " + where + ". Verify whether it is live and whether it belongs in client-side content.",
 			Remediation: "Remove secrets from client-visible responses and rotate any exposed credential.",
 		})
 	}

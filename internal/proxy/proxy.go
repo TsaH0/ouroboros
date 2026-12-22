@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -84,9 +85,10 @@ type Proxy struct {
 	ca            *CACert
 	maxBodyBytes  int64
 	maxWSCapture  int
-	invisiblePort string   // upstream port for invisible TLS clients
-	dialed        sync.Map // local address of every open upstream connection
-	stopCh        chan struct{}
+	invisiblePort string          // upstream port for invisible TLS clients
+	dialed        sync.Map        // local address of every open upstream connection
+	closing       context.Context // ends when Close is called
+	stop          context.CancelFunc
 	closeOnce     sync.Once
 }
 
@@ -108,8 +110,8 @@ func New(s store.Store, b *bus.Bus, sc scope.Service, is intercept.Service) *Pro
 		maxBodyBytes:  DefaultMaxBodyBytes,
 		maxWSCapture:  1 << 20,
 		invisiblePort: "443",
-		stopCh:        make(chan struct{}),
 	}
+	pxy.closing, pxy.stop = context.WithCancel(context.Background())
 	pxy.transport = pxy.newTransport(false)
 	pxy.transportH2 = pxy.newTransport(true)
 	if b != nil {
@@ -137,17 +139,28 @@ func (p *Proxy) newTransport(h2 bool) *http.Transport {
 	}
 }
 
-// Close releases idle upstream connections and unblocks any paused intercepted
-// requests so graceful shutdown does not stall waiting on user input.
+// Close releases idle upstream connections, ends open WebSockets and tunnels,
+// and unblocks any paused intercepted requests so graceful shutdown does not
+// stall waiting on user input.
 func (p *Proxy) Close() {
 	p.closeOnce.Do(func() {
-		close(p.stopCh)
+		p.stop()
 		for _, rt := range []http.RoundTripper{p.transport, p.transportH2} {
 			if tr, ok := rt.(*http.Transport); ok {
 				tr.CloseIdleConnections()
 			}
 		}
 	})
+}
+
+// SetInvisiblePort sets the upstream port of invisible TLS clients (default
+// 443): their handshake names a host but no port. Call it before serving.
+func (p *Proxy) SetInvisiblePort(port string) error {
+	if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+		return fmt.Errorf("invisible port must be 1-65535, got %q", port)
+	}
+	p.invisiblePort = port
+	return nil
 }
 
 func (p *Proxy) SetCA(ca *CACert) {
@@ -332,7 +345,7 @@ func waitFor[T any](ctx context.Context, p *Proxy, m *sync.Map, id string, drop 
 		return result, ""
 	case <-ctx.Done():
 		return drop, "client disconnected"
-	case <-p.stopCh:
+	case <-p.closing.Done():
 		return drop, "proxy shutting down"
 	case <-timer.C:
 		return drop, "intercept timeout"
@@ -452,29 +465,38 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p.exchange(in, writerSink{w: w})
 }
 
-func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
-	start := time.Now()
-	host := r.Host
-	if host == "" {
-		host = r.URL.Host
-	}
+// decrypts reports whether TLS to host (host:port) is intercepted rather than
+// tunnelled.
+func (p *Proxy) decrypts(host string) bool {
+	return p.ca != nil && (p.scope == nil || p.scope.Evaluate(&url.URL{Scheme: "https", Host: host})) && !p.passThrough(host)
+}
 
+// startTunnelFlow announces a new TLS connection to host (host:port).
+func (p *Proxy) startTunnelFlow(host, clientAddr string) *model.Flow {
 	flow := &model.Flow{
 		ID:         NewID(),
-		StartTime:  start,
-		ClientAddr: r.RemoteAddr,
+		StartTime:  time.Now(),
+		ClientAddr: clientAddr,
 		Scheme:     "https",
 		Host:       host,
 		State:      model.FlowPending,
 		Source:     model.SourceProxy,
 	}
-	u := &url.URL{Scheme: "https", Host: host}
 	if p.scope != nil {
-		flow.ScopeStatus = p.scope.Status(u)
+		flow.ScopeStatus = p.scope.Status(&url.URL{Scheme: "https", Host: host})
 	}
 	p.publish(msg.FlowStarted{Flow: flow.Snapshot()})
+	return flow
+}
 
-	if p.ca != nil && (p.scope == nil || p.scope.Evaluate(u)) && !p.passThrough(host) {
+func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
+	host := r.Host
+	if host == "" {
+		host = r.URL.Host
+	}
+
+	flow := p.startTunnelFlow(host, r.RemoteAddr)
+	if p.decrypts(host) {
 		hijacker, ok := w.(http.Hijacker)
 		if !ok {
 			p.failFlow(flow, "hijacking not supported")
@@ -520,6 +542,17 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		buffered, _ := bufrw.Reader.Peek(n)
 		_, _ = destConn.Write(buffered)
 	}
+	p.tunnel(flow, clientConn, destConn)
+}
+
+// tunnel copies bytes between client and dest until both are done or the proxy
+// closes, then closes them and records flow.
+func (p *Proxy) tunnel(flow *model.Flow, clientConn, destConn net.Conn) {
+	stop := context.AfterFunc(p.closing, func() {
+		clientConn.Close()
+		destConn.Close()
+	})
+	defer stop()
 
 	// Bidirectional tunnel copy. When either direction finishes, signal half-close
 	// (or close) on the destination so the opposite io.Copy does not hang forever.
@@ -541,8 +574,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	destConn.Close()
 
 	flow.State = model.FlowCompleted
-	flow.Duration = time.Since(start)
-	if p.passThrough(host) {
+	if p.passThrough(flow.Host) {
 		flow.AddTag(model.TagPassThrough)
 	}
 	p.finalizeFlow(flow)

@@ -27,6 +27,7 @@ type coreFlags struct {
 	upstream    *string
 	passThrough *string
 	invisible   *bool
+	invisPort   *string
 	extDir      *string
 	noExt       *bool
 }
@@ -40,6 +41,7 @@ func addCoreFlags(fs *flag.FlagSet) *coreFlags {
 		upstream:    fs.String("upstream-proxy", "", "Chain upstream traffic through http://, https:// or socks5:// proxy"),
 		passThrough: fs.String("pass-through", "", "Comma-separated host globs to tunnel without TLS interception"),
 		invisible:   fs.Bool("invisible", false, "Also accept non-proxy-aware clients (invisible proxying)"),
+		invisPort:   fs.String("invisible-port", "443", "Upstream port for TLS clients of --invisible"),
 		extDir:      fs.String("extensions", "", "Starlark extensions directory (default: ~/.config/ouroboros/extensions)"),
 		noExt:       fs.Bool("no-extensions", false, "Do not load extensions"),
 	}
@@ -80,6 +82,10 @@ func (c *coreFlags) newEngine(ctx context.Context, st store.Store, logf func(str
 	}
 	e, err := engine.New(ctx, st, engine.Config{ExtensionsDir: dir, LoadCA: true, Logf: logf})
 	if err != nil {
+		return nil, err
+	}
+	if err := e.Proxy.SetInvisiblePort(*c.invisPort); err != nil {
+		e.Close()
 		return nil, err
 	}
 	o := e.Proxy.Options()

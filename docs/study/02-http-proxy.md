@@ -177,8 +177,10 @@ client it would without the proxy.
 ### WebSockets
 
 A WebSocket starts as an HTTP request with `Upgrade: websocket`.
-`relayWebSocket` performs the handshake upstream, then `copyFrame` passes each
-frame on unchanged in both directions and stores up to 1 MiB of its payload.
+`relayWebSocket` runs that request through the hooks and Intercept like any
+other, performs the handshake upstream, then `copyFrame` passes each frame on
+unchanged in both directions and stores up to 1 MiB of its payload. Messages
+themselves are recorded but not held. Closing the proxy ends the connection.
 
 - Client frames are masked with XOR, as the protocol requires. The stored copy
   is unmasked; the forwarded bytes are untouched.

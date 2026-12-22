@@ -102,6 +102,8 @@ func TestQueryParitySQLiteVsMemory(t *testing.T) {
 		"ext:css":                   "6",
 		"mime:json":                 "21",
 		"body~abc123":               "1",
+		"body~v1/users":             "",
+		"any~v1/users":              "541",
 		"resp~Traceback":            "4",
 		"req~admin":                 "2",
 		`body~"most recent"`:        "4",

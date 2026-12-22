@@ -291,16 +291,61 @@ type editorDoneMsg struct {
 }
 
 // editorCommand builds the editor process from $VISUAL / $EDITOR (default vi).
+// The value is split into words like a shell does, so quoted paths with
+// spaces work; a value that names an existing file is used as one word.
 func editorCommand(path string) *exec.Cmd {
-	ed := os.Getenv("VISUAL")
-	if ed == "" {
-		ed = os.Getenv("EDITOR")
+	var parts []string
+	for _, name := range []string{"VISUAL", "EDITOR"} {
+		ed := strings.TrimSpace(os.Getenv(name))
+		if ed == "" {
+			continue
+		}
+		if _, err := os.Stat(ed); err == nil {
+			parts = []string{ed}
+		} else {
+			parts = splitWords(ed)
+		}
+		if len(parts) > 0 && parts[0] != "" {
+			break
+		}
+		parts = nil
 	}
-	if ed == "" {
-		ed = "vi"
+	if len(parts) == 0 {
+		parts = []string{"vi"}
 	}
-	parts := strings.Fields(ed)
 	return exec.Command(parts[0], append(parts[1:], path)...)
+}
+
+// splitWords splits s at unquoted white space. Single and double quotes group
+// words and are removed; there are no escapes, so Windows paths stay intact.
+func splitWords(s string) []string {
+	var words []string
+	var cur strings.Builder
+	var quote rune
+	inWord := false
+	for _, r := range s {
+		switch {
+		case quote != 0 && r == quote:
+			quote = 0
+		case quote != 0:
+			cur.WriteRune(r)
+		case r == '"' || r == '\'':
+			quote, inWord = r, true
+		case r == ' ' || r == '\t' || r == '\n':
+			if inWord {
+				words = append(words, cur.String())
+				cur.Reset()
+				inWord = false
+			}
+		default:
+			cur.WriteRune(r)
+			inWord = true
+		}
+	}
+	if inWord {
+		words = append(words, cur.String())
+	}
+	return words
 }
 
 // openInEditor writes content to a private temp file, suspends the TUI while

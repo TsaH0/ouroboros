@@ -2,9 +2,13 @@ package proxy
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
+	"io"
 	"net"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -17,7 +21,9 @@ import (
 //   - a plain HTTP request in origin form is routed by its Host header
 //     (ServeHTTP already does this);
 //   - a connection that starts with a TLS handshake is MITM'd directly,
-//     using the ClientHello's SNI as the upstream host on port 443.
+//     using the ClientHello's SNI as the upstream host on the port set with
+//     SetInvisiblePort. Hosts that are out of scope or on the pass-through
+//     list are tunnelled unread, as they are for CONNECT.
 //
 // Other connections are handed to the HTTP server unchanged.
 func (p *Proxy) WrapListener(l net.Listener) net.Listener {
@@ -71,7 +77,7 @@ func (l *invisibleListener) classify(c net.Conn) {
 			c.Close()
 			return
 		}
-		l.p.serveMITM(context.Background(), conn, "", c.RemoteAddr().String(), nil)
+		l.p.serveInvisibleTLS(conn, c.RemoteAddr().String())
 		return
 	}
 	select {
@@ -80,6 +86,54 @@ func (l *invisibleListener) classify(c net.Conn) {
 		c.Close()
 	}
 }
+
+// serveInvisibleTLS serves a client that started a TLS handshake without a
+// CONNECT request.
+func (p *Proxy) serveInvisibleTLS(client net.Conn, clientAddr string) {
+	ctx := context.Background()
+	sni, conn := peekSNI(client)
+	host := net.JoinHostPort(sni, p.invisiblePort)
+	if sni == "" || p.decrypts(host) {
+		p.serveMITM(ctx, conn, "", clientAddr, nil)
+		return
+	}
+	flow := p.startTunnelFlow(host, clientAddr)
+	dest, err := p.DialTunnel(ctx, host)
+	if err != nil {
+		conn.Close()
+		p.failFlow(flow, err.Error())
+		return
+	}
+	p.tunnel(flow, conn, dest)
+}
+
+// peekSNI reads a TLS ClientHello from c. It returns the server name in it, ""
+// when there is none, and a connection on which the hello is still unread.
+func peekSNI(c net.Conn) (string, net.Conn) {
+	var seen bytes.Buffer
+	var sni string
+	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
+	_ = tls.Server(helloConn{Conn: c, r: io.TeeReader(c, &seen)}, &tls.Config{
+		GetConfigForClient: func(h *tls.ClientHelloInfo) (*tls.Config, error) {
+			sni = strings.ToLower(h.ServerName)
+			return nil, errors.New("only the name was wanted")
+		},
+	}).Handshake()
+	_ = c.SetReadDeadline(time.Time{})
+	n := seen.Len()
+	br := bufio.NewReaderSize(&seen, n)
+	_, _ = br.Peek(n) // fills br, which readBufferedConn empties before reading c
+	return sni, &readBufferedConn{Conn: c, br: br}
+}
+
+// helloConn lets a TLS server read a ClientHello but not answer it.
+type helloConn struct {
+	net.Conn
+	r io.Reader
+}
+
+func (c helloConn) Read(p []byte) (int, error)  { return c.r.Read(p) }
+func (c helloConn) Write(p []byte) (int, error) { return len(p), nil }
 
 func (l *invisibleListener) Accept() (net.Conn, error) {
 	select {

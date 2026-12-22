@@ -15,6 +15,9 @@ import (
 // readHeaderTimeout stops idle half-open requests from holding connections.
 const readHeaderTimeout = 30 * time.Second
 
+// idleTimeout closes keep-alive connections that carry no new request.
+const idleTimeout = 2 * time.Minute
+
 // exposureWarning returns a warning when addr accepts connections from other
 // machines, or "" when only local clients can connect.
 func exposureWarning(addr string) string {
@@ -42,7 +45,7 @@ func startProxy(addr string, h http.Handler, errLog *log.Logger, wrap ...listene
 			ln = w(ln)
 		}
 	}
-	srv := &http.Server{Addr: ln.Addr().String(), Handler: h, ErrorLog: errLog, ReadHeaderTimeout: readHeaderTimeout}
+	srv := &http.Server{Addr: ln.Addr().String(), Handler: h, ErrorLog: errLog, ReadHeaderTimeout: readHeaderTimeout, IdleTimeout: idleTimeout}
 	go func() {
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errLog.Printf("proxy stopped: %v", err)

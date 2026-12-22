@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -31,8 +32,8 @@ func isWebSocketUpgrade(r *http.Request) bool {
 	return headerHasToken(r.Header, "Connection", "upgrade") && strings.EqualFold(r.Header.Get("Upgrade"), "websocket")
 }
 
-// relayWebSocket forwards a WebSocket handshake upstream and, once it is
-// accepted, relays frames in both directions, recording each one as a
+// relayWebSocket runs a WebSocket handshake through the request hooks and the
+// intercept gate, forwards it upstream and, once it is accepted, relays frames in both directions, recording each one as a
 // WSMessage. The permessage-deflate extension is not offered upstream so
 // recorded payloads are readable (Burp does the same).
 func (p *Proxy) relayWebSocket(in *inbound, client net.Conn, clientR *bufio.Reader) {
@@ -55,13 +56,24 @@ func (p *Proxy) relayWebSocket(in *inbound, client net.Conn, clientR *bufio.Read
 	}
 	p.publish(msg.FlowStarted{Flow: flow.Snapshot()})
 
-	outReq, err := http.NewRequestWithContext(context.Background(), http.MethodGet, target.String(), nil)
-	if err != nil {
-		p.failFlow(flow, err.Error())
-		writeRawError(client, http.StatusBadGateway, "bad websocket target")
+	out := &h1Sink{bw: bufio.NewWriter(client), method: r.Method}
+	preq := &Request{Method: r.Method, URL: target, Header: in.headers(target)}
+	p.runRequestHooks(in.ctx, flow, preq)
+	if !p.holdRequest(in.ctx, flow, preq, out) {
 		return
 	}
-	upstreamHeaders(outReq, in.headers(target))
+
+	ctx, cancel := context.WithCancel(in.ctx)
+	defer cancel()
+	stopCancel := context.AfterFunc(p.closing, cancel)
+	defer stopCancel()
+	outReq, err := http.NewRequestWithContext(ctx, preq.Method, preq.URL.String(), bytes.NewReader(preq.Body))
+	if err != nil {
+		p.failFlow(flow, err.Error())
+		out.writeError(http.StatusBadGateway, "bad websocket target")
+		return
+	}
+	upstreamHeaders(outReq, preq.Header)
 	outReq.Header.Del("Sec-WebSocket-Extensions")
 	outReq.Header.Set("Connection", "Upgrade")
 	outReq.Header.Set("Upgrade", "websocket")
@@ -69,7 +81,7 @@ func (p *Proxy) relayWebSocket(in *inbound, client net.Conn, clientR *bufio.Read
 	resp, err := p.transport.RoundTrip(outReq)
 	if err != nil {
 		p.failFlow(flow, err.Error())
-		writeRawError(client, http.StatusBadGateway, "upstream websocket handshake failed")
+		out.writeError(http.StatusBadGateway, "upstream websocket handshake failed")
 		return
 	}
 	flow.Response = &model.Message{StatusCode: resp.StatusCode, HTTPVersion: formatHTTPVersion(resp.ProtoMajor, resp.ProtoMinor),
@@ -81,7 +93,7 @@ func (p *Proxy) relayWebSocket(in *inbound, client net.Conn, clientR *bufio.Read
 		head, truncated, err := readBodyPrefix(resp.Body, p.bodyLimit())
 		if err != nil {
 			p.failFlow(flow, err.Error())
-			writeRawError(client, http.StatusBadGateway, "failed to read upstream response")
+			out.writeError(http.StatusBadGateway, "failed to read upstream response")
 			return
 		}
 		flow.Response.Body = captured(head, truncated, p.bodyLimit())
@@ -93,7 +105,7 @@ func (p *Proxy) relayWebSocket(in *inbound, client net.Conn, clientR *bufio.Read
 		flow.State = model.FlowCompleted
 		p.finalizeFlow(flow)
 		removeHopHeaders(resp.Header)
-		_ = (&h1Sink{bw: bufio.NewWriter(client), method: r.Method}).writeResponse(&reply{
+		_ = out.writeResponse(&reply{
 			status: resp.StatusCode, header: resp.Header, body: forwardBody(head, truncated, resp.Body), length: length})
 		return
 	}
@@ -118,6 +130,8 @@ func (p *Proxy) relayWebSocket(in *inbound, client net.Conn, clientR *bufio.Read
 			_ = client.Close()
 		})
 	}
+	stop := context.AfterFunc(p.closing, closeBoth)
+	defer stop()
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
@@ -131,11 +145,6 @@ func (p *Proxy) relayWebSocket(in *inbound, client net.Conn, clientR *bufio.Read
 		p.pumpFrames(upstream, client, flow, model.WSServerToClient)
 	}()
 	wg.Wait()
-}
-
-func writeRawError(w io.Writer, status int, text string) {
-	bw := bufio.NewWriter(w)
-	writeMITMError(bw, status, text)
 }
 
 // pumpFrames copies frames from src to dst byte-for-byte while recording

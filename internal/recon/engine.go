@@ -111,14 +111,17 @@ func (e *Engine) Run(ctx context.Context, target string) (*ReconSummary, error) 
 					Status:   "done",
 					Findings: len(findings),
 				}
+				partial := errors.Is(err, ErrOutputTruncated) && len(findings) > 0
 				if err != nil {
-					status.Status = "error"
 					status.Error = err.Error()
+					if !partial {
+						status.Status = "error"
+					}
 				}
 
 				mu.Lock()
 				providerStatuses = append(providerStatuses, status)
-				if err == nil {
+				if err == nil || partial {
 					allFindings = append(allFindings, findings...)
 				}
 				mu.Unlock()

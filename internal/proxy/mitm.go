@@ -272,32 +272,49 @@ func (e *exactReader) Read(p []byte) (int, error) {
 // chunkedBody de-chunks a request body and, at its end, consumes the trailer
 // section so the connection is positioned at the next request.
 type chunkedBody struct {
-	r    io.Reader
-	br   *bufio.Reader
-	done bool
+	r   io.Reader
+	br  *bufio.Reader
+	err error // how the body ended: io.EOF, or what broke it
 }
 
 func (c *chunkedBody) Read(p []byte) (int, error) {
-	if c.done {
-		return 0, io.EOF
+	if c.err != nil {
+		return 0, c.err
 	}
 	n, err := c.r.Read(p)
 	if errors.Is(err, io.EOF) {
-		c.done = true
-		for {
-			line, lerr := c.br.ReadSlice('\n')
-			if errors.Is(lerr, io.EOF) {
-				lerr = io.ErrUnexpectedEOF
-			}
-			if lerr != nil {
-				return n, lerr
-			}
-			if string(line) == "\r\n" || string(line) == "\n" {
-				break
-			}
+		if terr := skipTrailers(c.br); terr != nil {
+			err = terr
 		}
 	}
+	c.err = err
 	return n, err
+}
+
+// skipTrailers reads up to and including the empty line that ends a trailer
+// section, which may be as long as a request head.
+func skipTrailers(br *bufio.Reader) error {
+	total, lineStart := 0, true
+	for {
+		line, err := br.ReadSlice('\n')
+		if total += len(line); total > maxRequestHead {
+			return errors.New("request trailers too large")
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			lineStart = false
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			return io.ErrUnexpectedEOF
+		}
+		if err != nil {
+			return err
+		}
+		if lineStart && (string(line) == "\r\n" || string(line) == "\n") {
+			return nil
+		}
+		lineStart = true
+	}
 }
 
 func (c *chunkedBody) Close() error { return nil }
@@ -323,7 +340,7 @@ func (p *Proxy) serveMITMHTTP2(tlsConn *tls.Conn, host, clientAddr string, info 
 	}
 	go func() {
 		select {
-		case <-p.stopCh:
+		case <-p.closing.Done():
 			_ = srv.Close()
 		case <-l.closed:
 		}
