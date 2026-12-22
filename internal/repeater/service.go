@@ -68,7 +68,7 @@ func (s *HTTPService) newTransport(h2 bool) *http.Transport {
 		Protocols:             protocols,
 		DisableCompression:    true,
 		MaxIdleConns:          50,
-		MaxIdleConnsPerHost:   10,
+		MaxIdleConnsPerHost:   32, // as many as the fuzzer has workers
 		IdleConnTimeout:       60 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 30 * time.Second,
@@ -91,10 +91,17 @@ func (s *HTTPService) upstreamProxy(r *http.Request) (*url.URL, error) {
 // maxRedirects is where a redirect chain is taken for a loop.
 const maxRedirects = 10
 
-// do sends req. Redirects are followed only when asked to, and unless override
-// is set only while they stay in scope; the response is then the redirect
-// itself and note says why it was not followed.
-func (s *HTTPService) do(req *http.Request, http2, follow, override bool) (resp *http.Response, note string, err error) {
+// scopeCheck returns the check a send applies to every URL it requests.
+func (s *HTTPService) scopeCheck(override bool) func(*url.URL) bool {
+	return func(u *url.URL) bool {
+		return override || s.scope == nil || s.scope.Status(u) == model.ScopeInScope
+	}
+}
+
+// do sends req. Redirects are followed only when asked to, and only to URLs
+// that allowed accepts; otherwise the response is the redirect itself and note
+// says why it was not followed.
+func (s *HTTPService) do(req *http.Request, http2, follow bool, allowed func(*url.URL) bool) (resp *http.Response, note string, err error) {
 	client := *s.client
 	if http2 {
 		client = *s.h2
@@ -109,7 +116,7 @@ func (s *HTTPService) do(req *http.Request, http2, follow, override bool) (resp 
 		case len(via) >= maxRedirects:
 			note = fmt.Sprintf("stopped after %d redirects", maxRedirects)
 			return http.ErrUseLastResponse
-		case !override && s.scope != nil && s.scope.Status(next.URL) != model.ScopeInScope:
+		case !allowed(next.URL):
 			note = "redirect not followed, out of scope: " + next.URL.String()
 			return http.ErrUseLastResponse
 		}
@@ -191,13 +198,13 @@ func (s *HTTPService) replay(ctx context.Context, flow *model.Flow, edits Edits,
 		req.ContentLength = int64(len(body))
 	}
 
-	resp, _, err := s.do(req, false, edits.FollowRedirects, override)
+	resp, _, err := s.do(req, false, edits.FollowRedirects, s.scopeCheck(override))
 	if err != nil {
 		return nil, fmt.Errorf("send request: %w", err)
 	}
 	defer resp.Body.Close()
 
-	respBody, _, err := s.readBody(resp.Body)
+	respBody, _, err := readBody(resp.Body, s.respLimit())
 	if err != nil {
 		return nil, fmt.Errorf("read response body: %w", err)
 	}
@@ -217,10 +224,9 @@ func (s *HTTPService) respLimit() int64 {
 	return DefaultMaxResponseBytes
 }
 
-// readBody reads at most the response limit and reports whether r held more.
-// The bytes read before an error are returned with it.
-func (s *HTTPService) readBody(r io.Reader) (body []byte, truncated bool, err error) {
-	limit := s.respLimit()
+// readBody reads at most limit bytes and reports whether r held more. The bytes
+// read before an error are returned with it.
+func readBody(r io.Reader, limit int64) (body []byte, truncated bool, err error) {
 	body, err = io.ReadAll(io.LimitReader(r, limit+1))
 	if int64(len(body)) > limit {
 		return body[:limit], true, err

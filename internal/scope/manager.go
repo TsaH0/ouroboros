@@ -341,6 +341,15 @@ func (m *Manager) Status(u *url.URL) model.ScopeStatus {
 	return matcher.Status(u)
 }
 
+// NamesHost reports whether u is in scope because of a rule written for its
+// host. Rules that would include unrelated hosts as well, such as "*" or
+// "*.com", do not count. Tools that send many requests ask for this instead of
+// Status, so that the default scope of every host never authorises them.
+func (m *Manager) NamesHost(u *url.URL) bool {
+	matcher := m.matcher.Load()
+	return matcher != nil && matcher.NamesHost(u)
+}
+
 // HostStatus returns the scope status for a bare hostname.
 func (m *Manager) HostStatus(host string) model.ScopeStatus {
 	if strings.Contains(host, ":") && net.ParseIP(host) != nil {

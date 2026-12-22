@@ -28,6 +28,7 @@ are done.
 | Scanner workers | 2 | Run the checks |
 | HTTP connections | one per connection or HTTP/2 stream | Run `exchange()` |
 | Tunnels and WebSockets | 2 per connection | Copy one direction each |
+| Fuzzer | 1 dispatcher and up to 32 workers | Hand out and send payloads |
 | Recon providers | one per tool | Run a program and read its output |
 
 ### Shared data and its protection
@@ -42,9 +43,11 @@ are done.
 | Event bus subscribers | `RWMutex`; one bounded queue each |
 | Site map, logger | `RWMutex` |
 | Memory store | `RWMutex` |
+| Session macro values | Mutex; one shared run per value |
+| Fuzzer results | Mutex; the UI fetches copies |
 | Recon cache | `RWMutex`, with a second check before deleting |
 | SQLite | One connection in the process; WAL between processes |
-| Shutdown signal | A channel closed once, through `sync.Once` |
+| Shutdown signal | A context, canceled once |
 
 ## In depth
 
@@ -112,6 +115,21 @@ case <-ctx.Done():
 If the run is canceled, the providers are not waited for. They end by
 themselves, because `exec.CommandContext` kills their programs.
 
+### Pattern 6: one flight for everyone
+
+A session rule may log in to get a token. If 20 requests find the token expired,
+20 logins are wasteful, and wrong when each login invalidates the token of the
+one before. The first request starts the macro and leaves an entry with a `done`
+channel; the others find the entry and wait for the channel. The macro doesn't
+use the first request's context, because that client may leave while others
+wait. (`TestConcurrentRequestsShareOneMacroRun`,
+`TestCancelledRequestDoesNotFailTheOthers`)
+
+### Pattern 7: workers behind an unbuffered channel
+
+The fuzzer combines a rate limit, a worker limit and a pause button.
+[Chapter 15](15-fuzzer.md) explains it.
+
 ### The data race we found
 
 Switching interception on used to assign an ordinary field while request
@@ -146,15 +164,16 @@ won.
 
 ### Shutting down
 
-1. `Proxy.Close` closes `stopCh`. Every paused request wakes up and answers its
-   client. HTTP/2 connections are closed.
+1. `Proxy.Close` cancels the proxy's context. Every paused request wakes up and
+   answers its client. HTTP/2 connections, WebSockets and tunnels are closed.
 2. `Server.Shutdown` waits up to five seconds for ordinary requests.
 3. The bridge stops.
-4. The engine stops its consumer, lets the scanner finish its queue, and closes
+4. The engine stops a running fuzzer attack and its consumer, lets the scanner finish its queue, and closes
    the bus.
 5. The store is closed last.
 
 The order matters: whoever produces work stops before whoever consumes it.
-Hijacked connections, meaning tunnels and HTTP/1.1 inside TLS, are not waited
-for. They end with the process, which is fine for a desktop tool. A server
-would have to track them.
+`Server.Shutdown` does not know about hijacked connections. Tunnels and
+WebSockets register with the proxy's context (`context.AfterFunc`) and are
+closed by step 1. HTTP/1.1 inside TLS is not waited for and ends with the
+process, which is fine for a desktop tool. A server would have to track it.

@@ -177,6 +177,7 @@ type sendToMenu struct {
 func (m *AppModel) sendToItems() []sendItem {
 	items := []sendItem{
 		{"r", "Repeater (new tab)", func(m *AppModel, f *model.Flow) tea.Cmd { return m.sendToRepeater(f) }},
+		{"f", "Fuzzer (try payloads in one position)", func(m *AppModel, f *model.Flow) tea.Cmd { return m.sendToFuzzer(f) }},
 		{"a", "Comparer slot A (response)", func(m *AppModel, f *model.Flow) tea.Cmd { return m.sendToComparer(0, f, false) }},
 		{"b", "Comparer slot B (response)", func(m *AppModel, f *model.Flow) tea.Cmd { return m.sendToComparer(1, f, false) }},
 		{"A", "Comparer slot A (request)", func(m *AppModel, f *model.Flow) tea.Cmd { return m.sendToComparer(0, f, true) }},

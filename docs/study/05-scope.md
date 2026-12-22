@@ -53,6 +53,7 @@ Only `in_scope` counts as permission.
 | HTTPS | Decrypted only if in scope; otherwise tunnelled unread |
 | Editing a paused request, hooks | May not move a request out of scope |
 | Repeater | Asks before sending outside the scope; redirects stop at its edge |
+| Fuzzer | Needs a rule that **names the host**; checks every request and redirect; no override |
 | Recon | Asks before running against a target outside the scope |
 | Passive scanner | Checks only in-scope flows by default |
 | History | Shows a badge; `f` hides everything else |
@@ -152,6 +153,20 @@ is negligible, and it doesn't happen while a request waits.
 Earlier versions kept using the previous matcher after a typo, so later changes
 seemed to do nothing.
 
+### When "in scope" is not enough
+
+The default rule puts every host in scope. That is fine for decrypting your own
+browsing, but not for sending a thousand requests to somebody. So the fuzzer
+asks a stricter question, `NamesHost`: is the URL in scope, *and* does an
+include rule match it that would not match a stranger?
+
+The stranger test is simple. Swap the host for one that surely belongs to
+somebody else and see whether the rule still matches. Two are tried: a name
+under `.invalid`, and one under the same public suffix. The first exposes `*`
+and `.+`, the second exposes `*.com`, `*.co.uk` and `*.github.io`. Testing what
+a rule *does* works for wildcards and regular expressions alike; inspecting the
+pattern text would not.
+
 ### Presets
 
 With no preset active, all rules apply. With a preset active, only its rules
@@ -180,4 +195,5 @@ times. Merging them is a natural clean-up to suggest.
 | `TestInvalidRegexIsRejectedAndScopeKeepsWorking` | Typos in rules |
 | `TestStoredInvalidRuleFailsClosedUntilRemoved` | Damaged stored rules |
 | `TestWildcardsAfterALeadingStarDot` | Wildcards in every position |
+| `TestNamesHostNeedsARuleForThatHost` | Broad rules never authorise the fuzzer |
 | `TestPresetNamesAndDeletion` | Preset names and leftovers |

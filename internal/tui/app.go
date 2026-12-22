@@ -40,6 +40,7 @@ type AppModel struct {
 	ws             *workspace.Manager
 	interceptModel *InterceptModel   // queue of paused flows; outlives its pane
 	repeaterTabs   *repeaterTabsView // workspace 3; outlives its pane too
+	fuzz           *fuzzerView       // so does a running attack
 	viewSeq        uint64
 	width, height  int
 	ready          bool
@@ -137,6 +138,14 @@ func (m *AppModel) Update(mgs tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case toolTickMsg:
 		return m, tea.Batch(m.updatePanes(v), toolTick())
+	case fuzzTickMsg:
+		return m, m.fuzz.tick() // also while its pane is closed
+	case fuzzOpenMsg:
+		detail := NewDetailModel(v.flow, m.width, m.height)
+		return m, m.openFloating(&detailView{DetailModel: &detail, id: m.nextViewID("detail")})
+	case fuzzCompareMsg:
+		m.sendToComparer(0, v.baseline, false)
+		return m, m.sendToComparer(1, v.flow, false)
 	case editorDoneMsg:
 		return m, m.handleEditorDone(v)
 	case workspace.CommandMsg:

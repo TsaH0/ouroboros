@@ -41,6 +41,7 @@ type Source string
 const (
 	SourceProxy    Source = "proxy"
 	SourceRepeater Source = "repeater"
+	SourceFuzzer   Source = "fuzzer"
 )
 
 // Protocol is the client-facing application protocol of a flow.

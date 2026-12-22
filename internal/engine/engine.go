@@ -11,12 +11,14 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/url"
 	"slices"
 	"sync"
 
 	"github.com/TsaH0/ouroboros/internal/audit"
 	"github.com/TsaH0/ouroboros/internal/bus"
 	"github.com/TsaH0/ouroboros/internal/ext"
+	"github.com/TsaH0/ouroboros/internal/fuzzer"
 	"github.com/TsaH0/ouroboros/internal/intercept"
 	"github.com/TsaH0/ouroboros/internal/logger"
 	"github.com/TsaH0/ouroboros/internal/matchreplace"
@@ -75,8 +77,10 @@ type Engine struct {
 
 	logf      func(format string, args ...any)
 	mu        sync.Mutex
+	attack    *fuzzer.Attack // the latest one
 	stops     []func()
 	saved     proxy.Options // as persisted, without command-line overrides
+	closed    bool
 	closeOnce sync.Once
 }
 
@@ -358,10 +362,73 @@ func (e *Engine) RunExtensionAction(extName, action string, f *model.Flow) (stri
 	return "", fmt.Errorf("extension %q not loaded", extName)
 }
 
+// ErrHostNotNamed is returned for an attack on a host that is in scope only
+// because everything is.
+var ErrHostNotNamed = errors.New("the fuzzer needs a scope rule for this host; a rule for every host does not count")
+
+// ErrAttackRunning is returned when an attack is started during another one.
+var ErrAttackRunning = errors.New("another attack is still running")
+
+// maxFuzzResponse bounds the response bytes read per fuzzer request.
+const maxFuzzResponse = 1 << 20
+
+// CheckFuzzTarget reports why target may not be attacked, or nil.
+func (e *Engine) CheckFuzzTarget(target string) error {
+	u, err := url.Parse(target)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return fmt.Errorf("bad URL %q", target)
+	}
+	if !e.Scope.NamesHost(u) {
+		return fmt.Errorf("%s: %w", u.Host, ErrHostNotNamed)
+	}
+	return nil
+}
+
+// StartFuzz starts an attack; cfg says nothing about scope because every request
+// and redirect must go to a host that a scope rule names, without exception.
+// One attack runs at a time, and Close ends it.
+func (e *Engine) StartFuzz(cfg fuzzer.Config, http2 bool) (*fuzzer.Attack, error) {
+	if cfg.Template == nil {
+		return nil, errors.New("no position is marked")
+	}
+	if err := e.CheckFuzzTarget(cfg.Template.Baseline().URL); err != nil {
+		return nil, err
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return nil, errors.New("the engine is closed")
+	}
+	if e.attack != nil && e.attack.Status().State.Active() {
+		return nil, ErrAttackRunning
+	}
+	send := func(ctx context.Context, edits repeater.Edits) (*repeater.Result, error) {
+		return e.Repeater.Probe(ctx, edits, model.SourceFuzzer, http2, maxFuzzResponse, e.Scope.NamesHost)
+	}
+	a, err := fuzzer.Start(context.Background(), send, cfg)
+	if err != nil {
+		return nil, err
+	}
+	e.attack = a
+	return a, nil
+}
+
+// stopFuzz ends the running attack and refuses new ones.
+func (e *Engine) stopFuzz() {
+	e.mu.Lock()
+	e.closed = true
+	a := e.attack
+	e.mu.Unlock()
+	if a != nil {
+		a.Stop()
+	}
+}
+
 // Close stops background work and closes the bus. It does not close the
 // store.
 func (e *Engine) Close() {
 	e.closeOnce.Do(func() {
+		e.stopFuzz()
 		e.Proxy.Close()
 		e.mu.Lock()
 		stops := e.stops

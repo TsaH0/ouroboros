@@ -120,6 +120,9 @@ func (m *AppModel) renderTopBar() string {
 		right = stTitle.Render("proj:"+m.activeProject) + " "
 	}
 	alert := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("255")).Background(lipgloss.Color(colRed))
+	if badge := m.fuzz.badge(); badge != "" {
+		right += alert.Render(" "+badge+" ") + " "
+	}
 	switch {
 	case m.interceptEnabled && narrow:
 		right += alert.Render(" ● ON ")
@@ -154,7 +157,7 @@ var helpSections = []helpSection{
 		{"1 … 9", "Target · Proxy · Repeater · Intercept · Issues · Decoder · Comparer · Logger · Scope"},
 		{"0", "Open another HTTP History pane"},
 		{"Ctrl+P or :", "Command palette (recon, websockets, sequencer, match-replace, options, …)"},
-		{"Ctrl+S", "Send selected flow to Repeater / Comparer / Decoder / Sequencer / extension"},
+		{"Ctrl+S", "Send selected flow to Repeater / Fuzzer / Comparer / Decoder / Sequencer / extension"},
 		{"Ctrl+E", "Edit the selected request (or paused request/response) in $EDITOR"},
 		{"I / z", "Inspector for the selected flow / zoom the focused pane"},
 		{"Ctrl+h/j/k/l", "Move focus between split panes"},
@@ -183,6 +186,13 @@ var helpSections = []helpSection{
 		{"R / p / y", "Follow redirects / pretty JSON / copy cURL"},
 		{"[ ] t X", "Repeater tabs: previous / next / new / close"},
 		{"< > H", "Repeater: step through send history / toggle HTTP/2"},
+	}},
+	{"Fuzzer (^s f, or :fuzzer)", [][2]string{
+		{"m / M", "Mark the next value / remove the mark (ctrl+t types § while editing)"},
+		{"enter / F5", "Start, after asking"},
+		{"space / x / b", "Pause or resume / stop / switch between setup and results"},
+		{"o / d", "Sort / show only responses that differ from the baseline"},
+		{"enter / c / S", "Open / compare with the baseline / save the response to history"},
 	}},
 	{"Projects & Commands", [][2]string{
 		{"N / P", "New project / switch project"},

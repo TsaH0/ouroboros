@@ -79,13 +79,31 @@ func (s *HTTPService) record(f *model.Flow) {
 // recorded flow. HTTP2 forces an h2-capable client. Scope is enforced unless
 // override is set.
 func (s *HTTPService) Send(ctx context.Context, parent *model.Flow, edits Edits, http2, override bool) (*Result, error) {
+	return s.send(ctx, parent, edits, sendOptions{http2: http2, allowed: s.scopeCheck(override),
+		source: model.SourceRepeater, limit: s.respLimit(), record: s.record})
+}
+
+// Probe sends a request for a tool that sends many: the flow is returned but
+// not recorded, and at most limit bytes of the response are read. allowed
+// decides about the request and every redirect; there is no override.
+func (s *HTTPService) Probe(ctx context.Context, edits Edits, source model.Source, http2 bool, limit int64, allowed func(*url.URL) bool) (*Result, error) {
+	return s.send(ctx, nil, edits, sendOptions{http2: http2, allowed: allowed, source: source, limit: limit, record: func(*model.Flow) {}})
+}
+
+type sendOptions struct {
+	http2   bool
+	allowed func(*url.URL) bool // checked for the request and every redirect
+	source  model.Source
+	limit   int64 // response bytes read
+	record  func(*model.Flow)
+}
+
+func (s *HTTPService) send(ctx context.Context, parent *model.Flow, edits Edits, o sendOptions) (*Result, error) {
 	method, urlStr, headers, body := resolve(parent, edits)
-	if s.scope != nil && !override {
-		if u, err := url.Parse(urlStr); err == nil && s.scope.Status(u) != model.ScopeInScope {
-			return nil, ErrOutOfScope
-		}
-	}
 	u, err := url.Parse(urlStr)
+	if err == nil && !o.allowed(u) {
+		return nil, ErrOutOfScope
+	}
 	if err != nil || u.Host == "" {
 		return nil, fmt.Errorf("bad URL %q", urlStr)
 	}
@@ -111,7 +129,7 @@ func (s *HTTPService) Send(ctx context.Context, parent *model.Flow, edits Edits,
 
 	start := time.Now()
 	flow := &model.Flow{
-		ID: newID(), StartTime: start, Scheme: u.Scheme, Host: u.Host, Source: model.SourceRepeater,
+		ID: newID(), StartTime: start, Scheme: u.Scheme, Host: u.Host, Source: o.source,
 		Request: &model.Message{Method: preq.Method, URL: preq.URL.String(), HTTPVersion: "HTTP/1.1",
 			Headers: cloneHeaders(preq.Header), Body: preq.Body},
 		State: model.FlowPending, Protocol: model.ProtoHTTP1,
@@ -122,7 +140,7 @@ func (s *HTTPService) Send(ctx context.Context, parent *model.Flow, edits Edits,
 	if s.scope != nil {
 		flow.ScopeStatus = s.scope.Status(u)
 	}
-	resp, redirectNote, err := s.do(req, http2, edits.FollowRedirects, override)
+	resp, redirectNote, err := s.do(req, o.http2, edits.FollowRedirects, o.allowed)
 	total := time.Since(start)
 	var notes []string
 	if sessionErr != nil {
@@ -134,17 +152,17 @@ func (s *HTTPService) Send(ctx context.Context, parent *model.Flow, edits Edits,
 	flow.Notes = strings.Join(notes, "\n")
 	if err != nil {
 		flow.State, flow.Error, flow.Duration = model.FlowFailed, err.Error(), total
-		s.record(flow)
+		o.record(flow)
 		return nil, fmt.Errorf("send request: %w", err)
 	}
 	defer resp.Body.Close()
-	respBody, truncated, err := s.readBody(resp.Body)
+	respBody, truncated, err := readBody(resp.Body, o.limit)
 	t := timing()
 	t.Total = time.Since(start)
 	if err != nil {
 		err = fmt.Errorf("read response body: %w", err)
 		flow.State, flow.Error, flow.Duration = model.FlowFailed, err.Error(), t.Total
-		s.record(flow)
+		o.record(flow)
 		return nil, err
 	}
 	if truncated {
@@ -157,7 +175,7 @@ func (s *HTTPService) Send(ctx context.Context, parent *model.Flow, edits Edits,
 		flow.Protocol = model.ProtoHTTP2
 		flow.Request.HTTPVersion = "HTTP/2"
 	}
-	s.record(flow)
+	o.record(flow)
 	return &Result{Response: msg, Timing: t, Flow: flow}, nil
 }
 

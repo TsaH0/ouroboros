@@ -15,6 +15,9 @@
 - **The Advisor** is an AI agent that reads your notebook. It cannot hold up the
   post office, because it works in a different building.
 
+- **The fuzzer** repeats one letter with one word changed, hundreds of times. It
+  has its own [chapter](15-fuzzer.md).
+
 ## Medium
 
 ### Repeater

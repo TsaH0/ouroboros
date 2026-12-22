@@ -48,7 +48,7 @@ is being drawn.
 | `4` | Intercept | `9` | Scope |
 | `5` | Issues | | |
 
-Other tools open from the command palette (`Ctrl+P` or `:`): Recon, Sequencer,
+Other tools open from the command palette (`Ctrl+P` or `:`): Fuzzer, Recon, Sequencer,
 WebSockets, Match & Replace, options and extensions. Details and editors open
 as a floating window.
 

@@ -99,6 +99,7 @@ func (m *AppModel) paletteCommands() []paletteCmd {
 	}
 	return append(cmds,
 		paletteCmd{"websockets", "Open WebSocket frames of every connection", func(m *AppModel) tea.Cmd { return m.openWebSockets("") }},
+		paletteCmd{"fuzzer", "Open Fuzzer (try payloads in one position of a request)", func(m *AppModel) tea.Cmd { _, c := m.openFuzzer(); return c }},
 		paletteCmd{"recon", "Open Recon (passive subdomain/endpoint discovery)", (*AppModel).openReconPane},
 		paletteCmd{"sequencer", "Open Sequencer (token randomness)", func(m *AppModel) tea.Cmd { _, c := m.openSequencer(); return c }},
 		paletteCmd{"match-replace", "Edit Match & Replace rules", func(m *AppModel) tea.Cmd { return m.openSettings(0) }},

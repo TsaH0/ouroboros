@@ -177,6 +177,27 @@ func (m *AppModel) sendToSequencer(f *model.Flow) tea.Cmd {
 	return cmd
 }
 
+func (m *AppModel) openFuzzer() (*fuzzerView, tea.Cmd) {
+	v, cmd := m.focusOrOpen(is[*fuzzerView], func() workspace.View {
+		if m.fuzz == nil {
+			m.fuzz = newFuzzerView(m.eng, m.nextViewID("fuzzer"))
+		}
+		return m.fuzz
+	})
+	return v.(*fuzzerView), cmd
+}
+
+func (m *AppModel) sendToFuzzer(f *model.Flow) tea.Cmd {
+	if rv, ok := m.focusedView().(*repeaterTabsView); ok && m.floating == nil && rv.tab() != nil {
+		f = repeaterFlow(&rv.tab().m) // as edited, which may not have been sent yet
+	}
+	v, cmd := m.openFuzzer()
+	if err := v.load(f); err != nil {
+		return tea.Batch(cmd, toast("✗ %v", err))
+	}
+	return cmd
+}
+
 func (m *AppModel) openInspector(f *model.Flow) tea.Cmd {
 	if f == nil {
 		return toast("Nothing selected to inspect")

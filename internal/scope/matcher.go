@@ -2,10 +2,14 @@ package scope
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
+
+	"golang.org/x/net/publicsuffix"
 )
 
 // compiledRule is a rule ready for matching.
@@ -67,6 +71,38 @@ func (m *Matcher) Status(u *url.URL) Status {
 		}
 	}
 	return StatusUnknown
+}
+
+// NamesHost: see Manager.NamesHost.
+func (m *Matcher) NamesHost(u *url.URL) bool {
+	if u == nil || u.Hostname() == "" || m.Status(u) != StatusInScope {
+		return false
+	}
+	return slices.ContainsFunc(m.rules, func(cr compiledRule) bool {
+		if cr.rule.Action != ActionInclude || cr.rule.Kind == RuleKindPath || !matchRule(cr, u) {
+			return false
+		}
+		return !slices.ContainsFunc(unrelatedHosts(u.Hostname()), func(host string) bool {
+			other := *u
+			other.Host = host
+			if port := u.Port(); port != "" {
+				other.Host += ":" + port
+			}
+			return matchRule(cr, &other)
+		})
+	})
+}
+
+// unrelatedHosts returns names that belong to somebody else than host: one
+// anywhere, and one under the same public suffix (com, co.uk, github.io).
+func unrelatedHosts(host string) []string {
+	const probe = "ouroboros-scope-probe"
+	hosts := []string{probe + ".invalid"}
+	if net.ParseIP(host) == nil && strings.Contains(host, ".") {
+		suffix, _ := publicsuffix.PublicSuffix(strings.ToLower(strings.TrimSuffix(host, ".")))
+		hosts = append(hosts, probe+"."+suffix)
+	}
+	return hosts
 }
 
 // HostStatus returns the scope status for a bare hostname.

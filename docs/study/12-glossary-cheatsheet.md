@@ -49,9 +49,9 @@ Say these four sentences while drawing:
 
 | What | Number |
 |---|---|
-| Code | about 24,000 lines, plus 10,000 lines of tests |
-| Tests | 355 test functions in 29 of 34 packages |
-| Commits | 48, from 2026-08-06 to 2026-12-21 |
+| Code | about 26,000 lines, plus 12,000 lines of tests |
+| Tests | 402 test functions in 30 of 35 packages |
+| Commits | 52, from 2026-08-06 to 2026-12-22 |
 | Listener | `127.0.0.1:8080` |
 | Kept per body, per WebSocket message | 10 MiB, 1 MiB |
 | Pause before dropping | 5 minutes |
@@ -60,6 +60,7 @@ Say these four sentences while drawing:
 | Certificate cache | 512, renewed 24 h before expiry |
 | Upstream connections | 100 idle, 10 per host, closed after 90 s |
 | Repeater | 30 s, 10 MiB, 10 redirects |
+| Fuzzer | 10 requests/s, 5 workers (max. 500 and 32); 3 baseline requests; 64 MiB of responses kept |
 | Scanner | 10 checks, 2 workers, queue of 4,096 |
 | History, memory store, Logger | 5,000, 10,000 and 10,000 flows |
 | Preview, viewer, unpacked for display | 8 KiB, 256 KiB, 1 MiB |
@@ -129,6 +130,7 @@ Say these four sentences while drawing:
 | **Scope** | The hosts you are allowed to test |
 | **Fail closed** | When something is broken, forbid instead of allow |
 | **Passive scan** | Checking recorded traffic without sending anything |
+| **Fuzzing** | Sending many variations of an input to see what reacts differently |
 | **IDOR** | Reading someone else's data by changing an ID |
 | **SSRF** | Making a server send a request for you |
 | **Argument injection** | Input that a program mistakes for an option |
@@ -152,6 +154,7 @@ Say these four sentences while drawing:
 | Events | `internal/bus/bus.go`, `internal/tui/bridge.go` |
 | UI root and keys | `internal/tui/app.go`, `app_keys.go` |
 | Safe display | `internal/tui/httpfmt.go` |
+| Fuzzer | `internal/fuzzer/attack.go`, `compare.go`, `template.go` |
 | Scanner | `internal/audit/audit.go`, `checks.go` |
 | MCP server | `internal/mcpserver/` |
 

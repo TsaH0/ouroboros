@@ -20,7 +20,7 @@
 
 Ouroboros sits between your browser and the web, like Burp Suite or Caido. It records every request and response in a local SQLite file and lets you search, pause, edit and replay them, all from the keyboard. It is a single Go binary, needs no account, and works over SSH.
 
-**Contents:** [Quick start](#quick-start) · [What it does](#what-it-does) · [HTTPS setup](#https-setup) · [Keys](#keys) · [Command line](#command-line) · [Headless and CI](#headless-and-ci) · [Extensions](#extensions) · [MCP server](#mcp-server) · [How it works](#how-it-works) · [Safety and privacy](#safety-and-privacy) · [Development](#development)
+**Contents:** [Quick start](#quick-start) · [What it does](#what-it-does) · [HTTPS setup](#https-setup) · [Keys](#keys) · [Fuzzer](#fuzzer) · [Command line](#command-line) · [Headless and CI](#headless-and-ci) · [Extensions](#extensions) · [MCP server](#mcp-server) · [How it works](#how-it-works) · [Safety and privacy](#safety-and-privacy) · [Development](#development)
 
 ## Quick start
 
@@ -64,6 +64,7 @@ The request appears in the History pane. Press `Enter` to open it, `r` to send i
 
 - **History** with a filter language: `host:api status:4xx method:POST body~"token" -ext:js`.
 - **Repeater** with tabs, send history, timing (DNS, connect, TLS, first byte) and an HTTP/2 switch.
+- **[Fuzzer](#fuzzer)** that tries a list of payloads in one position of a request and shows which responses differ from the normal one.
 - **Decoder** for chained transforms (URL, HTML, Base64, hex, gzip, hashes, JWT), **Comparer** for diffs by line, word or byte, and **Sequencer** for token randomness.
 - **Target** builds a site map from your traffic, and **Logger** lists what the browser and the Repeater sent.
 
@@ -73,7 +74,7 @@ The request appears in the History pane. Press `Enter` to open it, `r` to send i
 - **Recon** runs `subfinder`, `gau`, `waybackurls`, `whatweb` and `searchsploit`, if you have them installed, and adds the URLs it finds to the site map.
 - An **[MCP server](#mcp-server)** gives an AI agent read-only access to the captured traffic.
 
-Ouroboros has no Intruder-style attack engine and no active scanner. Findings come from traffic you generated yourself.
+Ouroboros has no active scanner. Findings come from traffic you generated yourself. The only tool that sends many requests is the Fuzzer, and it needs a scope rule for the exact target first.
 
 ## HTTPS setup
 
@@ -125,7 +126,7 @@ Press `?` in the app for the full list.
 | `N` / `P` | New project / switch project |
 | `Ctrl+C` | Quit |
 
-The palette also opens tools that have no number: `recon`, `sequencer`, `websockets`, `match-replace`, `options` and `extensions`. These commands work as in Vim: `:w name` saves the scope rules as a project, `:e name` loads one, `:ls` lists them, `:clear` clears the screen, `:wipe` deletes the stored history after asking, and `:q` quits.
+The palette also opens tools that have no number: `fuzzer`, `recon`, `sequencer`, `websockets`, `match-replace`, `options` and `extensions`. These commands work as in Vim: `:w name` saves the scope rules as a project, `:e name` loads one, `:ls` lists them, `:clear` clears the screen, `:wipe` deletes the stored history after asking, and `:q` quits.
 
 ### History
 
@@ -148,7 +149,7 @@ A plain word in the filter searches host, path, method and status. For anything 
 |---|---|
 | `host:` `path:` `method:` `ext:` `mime:` `tag:` | Those parts of the flow |
 | `status:404` `status:4xx` `status:>=400` `status:400-599` | Response status |
-| `source:repeater` | Which tool sent it |
+| `source:repeater` `source:fuzzer` | Which tool sent it |
 | `in:scope` | In-scope flows |
 | `body~` `req~` `resp~` `header~` | Text in the messages. In stored history, `body~`, `req~` and `resp~` also search headers |
 
@@ -173,11 +174,40 @@ To pause responses as well, turn that on under `:options`. A message nobody deci
 |---|---|
 | Target | `Enter` or `l` expand, `h` collapse, `/` filter. Dimmed entries were discovered but never requested; `⚑n` counts issues |
 | Issues | `s` minimum severity, `c` confirm, `x` false positive, `o` reopen |
+| Fuzzer | `m` mark the next value, `Enter` start, `Space` pause, `x` stop, `o` sort, `d` only different, `c` compare with the normal response, `S` save. See [Fuzzer](#fuzzer) |
 | Decoder | `i` edit the input, `a` add a transform, `x` remove the last, `c` clear, `y` copy the result |
 | Comparer | `m` lines, words or bytes, `w` swap sides, `j`/`k` scroll |
 | Logger | `/` filter, with the same language as History |
 | WebSockets | `G` follow new messages, `x` text or hex, `a` this connection or all, `/` filter |
 | Match & Replace | `a` add, `space` turn on or off, `d` delete. A rule is `part \| match \| replace \| regex (y/n) \| comment`; to use a literal pipe in a rule, put a backslash before it |
+
+## Fuzzer
+
+The Fuzzer repeats one request with a different payload each time, for example to find order numbers that belong to somebody else.
+
+1. Put the target in scope with a rule that names it: press `i` on a flow in History, or add it in Scope (`9`). Rules such as `*` or `*.com` are not enough.
+2. Select a request in History or the Repeater and press `Ctrl+S`, then `f`. The first value is already marked, as in `?id=§1§`. Press `m` for the next one, or type `§` around any text with `Ctrl+T` while editing.
+3. Press `i` and enter the payloads, one per line. `Esc` ends editing. These lines stand for many:
+
+   | Line | Payloads |
+   |---|---|
+   | `@range 1-500` | Numbers. `001-500` keeps the zeros, `0-500/10` counts in tens |
+   | `@file ~/words.txt` | Every line of a file |
+   | `@empty` | An empty value |
+
+4. Press `Enter`, check the summary, and confirm with `y`.
+
+Ouroboros first sends the unmodified request three times to learn what a normal response looks like and how much it varies. Each result then shows whether its status, length, or grep match differs, or whether it was much slower. A page that only repeats your payload is not reported.
+
+| Setting | Default | Limit |
+|---|---|---|
+| Requests per second | 10 | 500 |
+| Requests at the same time | 5 | 32 |
+| Payloads | 1,000 | 100,000 |
+
+Payloads are percent-encoded in URLs and form bodies; `e` sends them as they are. The attack pauses by itself after 20 failures in a row, continues if you close the pane (the top bar shows `FUZZ`), and ends when you quit. Session rules apply to every request, and the requests their macros send are not counted in the rate.
+
+Results are not stored in the history. Press `S` to save one; it then appears in the Logger.
 
 ## Command line
 
@@ -291,6 +321,7 @@ Browser / CLI tool / test suite
 │ internal/engine              │   │ SQLite WAL (schema v3)          │
 │  audit (passive) → findings  │──►│  flows · flow_bodies (zstd)     │
 │  sitemap · logger · repeater │   │  flows_fts (FTS5 trigram)       │
+│  fuzzer                      │   │                                 │
 └──────┬───────────────┬───────┘   │  findings · ws_messages         │
        │ tui.Bridge    │           └───────────────┬─────────────────┘
        ▼               ▼                           │ query_only
@@ -317,6 +348,7 @@ The [study guide](docs/study/README.md) explains the design in depth, from first
 
 - **Scope decides what is decrypted.** HTTPS to a host that is not in scope is tunnelled unread. Plain HTTP is always recorded.
 - **Tools respect the scope.** The Repeater and Recon ask before they contact a host outside it, Repeater redirects stop at its edge, and a paused request cannot be edited to leave it.
+- **The Fuzzer is stricter.** It only contacts hosts that a scope rule names, checks every request and redirect, and has no override. The default rule for every host does not count.
 - **Broken rules fail closed.** Invalid rules are rejected. If a stored rule is damaged, nothing counts as in scope until you fix it.
 - **Captured traffic contains secrets.** The database holds cookies, tokens and bodies unencrypted. Only your user can read a new database; look after any copies.
 - **Wiping history removes it from the file**, not just from the list. Issues are kept.
