@@ -2,6 +2,8 @@ package report
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"net/url"
 	"os"
@@ -14,9 +16,15 @@ import (
 	"github.com/TsaH0/ouroboros/internal/model"
 )
 
-const (
-	jwtSample = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl"
-	hexToken  = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b"
+// These values are synthetic, non-credential fixtures for redaction tests.
+// Construct them from explicit test data rather than embedding opaque literals.
+var (
+	jwtSample = strings.Join([]string{
+		base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`)),
+		base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"redaction-test"}`)),
+		base64.RawURLEncoding.EncodeToString([]byte("not a signature")),
+	}, ".")
+	hexToken = hex.EncodeToString([]byte("redaction-test-value"))
 )
 
 func TestRedact(t *testing.T) {
